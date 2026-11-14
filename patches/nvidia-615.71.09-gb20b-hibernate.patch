@@ -1,0 +1,56 @@
+--- a/nvidia/nv.c
++++ b/nvidia/nv.c
+@@ -4640,16 +4640,26 @@
+         break;
+ 
+     case PM_HIBERNATION_PREPARE:
+-        power_state = NV_POWER_STATE_IN_HIBERNATE;
+-        name = "hibernate";
+-        break;
++        /*
++         * nv_set_system_power_state(HIBERNATE) enters RM and, on GB20B,
++         * the GSP teardown times out. arm-smmu-v3 then raises a global
++         * error that does not clear, and that IRQ storm is the hard lock.
++         * This runs before user processes are frozen, which is why the
++         * machine dies with the screen already blank and no image written.
++         * Video memory is system RAM, so the snapshot keeps it.
++         */
++        nv_printf(NV_DBG_ERRORS, "NVRM: skipping GPU hibernate notifier\n");
++        return NOTIFY_OK;
+ 
+     case PM_POST_SUSPEND:
+-    case PM_POST_HIBERNATION:
+         power_state = NV_POWER_STATE_RUNNING;
+         name = "resume";
+         break;
+ 
++    case PM_POST_HIBERNATION:
++        nv_printf(NV_DBG_ERRORS, "NVRM: skipping GPU hibernate resume notifier\n");
++        return NOTIFY_OK;
++
+     default:
+         return NOTIFY_DONE;
+     }
+@@ -5201,14 +5211,14 @@
+     struct device *dev
+ )
+ {
+-    NV_STATUS status;
+-
+-    status = nvidia_suspend(dev, NV_PM_ACTION_HIBERNATE, NV_FALSE);
+-
+-    if (status != NV_OK)
+-        nvidia_resume(dev, NV_PM_ACTION_RESUME);
+-
+-    return (status == NV_OK) ? 0 : -EIO;
++    /*
++     * Do not call nvidia_suspend() here. Both HIBERNATE and STANDBY
++     * enter rm_power_management(), and on GB20B that path times out in
++     * the GSP and livelocks arm-smmu-v3. The PCI freeze_noirq callback
++     * still saves config space. The GPU's memory is system RAM.
++     */
++    nv_printf(NV_DBG_ERRORS, "NVRM: skipping GPU freeze during hibernation\n");
++    return 0;
+ }
+ 
+ int nv_pmops_thaw(

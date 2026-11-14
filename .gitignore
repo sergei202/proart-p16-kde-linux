@@ -1,0 +1,12 @@
+# Ubuntu linux-nvidia source and its build tree. Re-downloadable, tens of GiB.
+/upstream/
+
+# NVIDIA 615 open-module tree, including objects. The driver edit is in patches/.
+/nvidia-615.71.09/
+
+# Kernel and module build logs.
+*.log
+
+# Local agent state.
+.claude/
+.cursor/
