@@ -1,5 +1,17 @@
 # Changes
 
+## 2026-11-16 — Low-power sleep on Linux 7.3
+
+Hibernation is shelved. The N1X's GPU firmware cannot keep its state across a power-off, so every resume would have to restart the GPU from scratch underneath a running desktop.
+
+Sleep is the new target. The firmware has a deep platform idle state, Standby-DRIPS, that Windows uses for Modern Standby. Linux never reaches it, so s2idle draws about 12 W. A published patch series for this laptop lets s2idle reach that state, and two owners measured about 1.3 to 1.55 W on BIOS 303. It targets vanilla Linux 7.3.
+
+A new kernel, `7.3.0-p16`, is installed beside the existing ones and is not the default. It is kernel.org's Linux 7.3 (signature checked) with all 86 series patches and the speaker routing patch. The config is Ubuntu's stock one plus `p16-sleep-7.3.fragment`. The NVIDIA 615.71.09 driver is Ubuntu's own, with one fix for an API that changed in 7.3. The ProArt battery and keyboard DKMS modules are not built for it, because the series includes its own drivers for both. The speaker firmware-ID module is built for it. To try it, pick "Ubuntu, with Linux 7.3.0-p16" under Advanced options in GRUB.
+
+It works. Two sleeps on the first boot both succeeded and reached Standby-DRIPS. A one-hour sleep on battery used 1.51 Wh, about 1.4 to 1.5 W, against about 12 W before. Audio, Wi-Fi, the GPU and the keyboard all came back. The battery needs no ProArt driver on 7.3. After a long top-off it read 100 % for the first few minutes on battery, because the firmware rounds the last 0.5 % up to full.
+
+7.3 is now the GRUB default. The 7.0 kernels are still under Advanced options. The hibernation `resume=` arguments are gone from the kernel command line. The touchscreen's phantom pen battery is hidden again: the ILITEK quirk patch from 7.0 is now applied to the 7.3 HID module and takes effect from the next boot.
+
 ## 2026-11-14 — Hibernate this ProArt
 
 Stock `linux-nvidia` 7.0.0-1025 has `CONFIG_HIBERNATION` unset. The custom kernel is `7.0.14-1025-nvidia-hibernate`, built from `upstream/linux-nvidia-7.0.0` with `hibernation.fragment` (LZ4 only, `LOCALVERSION=-1025-nvidia-hibernate`). The stock kernel stays installed. Resume is `resume=PARTUUID=704bc192-280c-4e0a-ad0a-6c0c8bf89da2 resume_offset=258560000` on `/swapfile`. `early_lookup_bdev()` does not accept a filesystem `UUID=`. NVMe names swap between boots, so a `/dev/nvme*` resume path is wrong.

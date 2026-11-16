@@ -12,3 +12,5 @@
 .cursor/
 open-gpu-kernel-modules/
 acpi-dump/
+/nvidia-615.71.09-7.3/
+/proart-audio-7.3/

@@ -1,0 +1,16 @@
+diff -ruN a/nvidia/os-interface.c b/nvidia/os-interface.c
+--- a/nvidia/os-interface.c	2026-11-16 13:36:21.827242642 -0600
++++ b/nvidia/os-interface.c	2026-11-16 13:36:21.828880722 -0600
+@@ -3028,7 +3028,12 @@
+ #if defined(NV_DMEM_CGROUP_PRESENT)
+ void* NV_API_CALL os_dmem_cgroup_register_region(const char *name, NvU64 size, NvU64 precharge, void **prechargePool)
+ {
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
++    void *region = dmem_cgroup_register_region(
++        &(struct dmem_cgroup_init){ .size = size }, "%s", name);
++#else
+     void *region = dmem_cgroup_register_region(size, name);
++#endif
+     if (IS_ERR(region))
+     {
+         return NULL;
