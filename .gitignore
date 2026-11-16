@@ -10,3 +10,5 @@
 # Local agent state.
 .claude/
 .cursor/
+open-gpu-kernel-modules/
+acpi-dump/

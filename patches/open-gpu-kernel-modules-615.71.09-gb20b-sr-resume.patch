@@ -1,0 +1,365 @@
+diff --git a/src/nvidia-modeset/include/nvkms-types.h b/src/nvidia-modeset/include/nvkms-types.h
+index f0e917d..3869709 100644
+--- a/src/nvidia-modeset/include/nvkms-types.h
++++ b/src/nvidia-modeset/include/nvkms-types.h
+@@ -999,6 +999,7 @@ typedef struct _NVEvoDevRec {
+ 
+     NvU8                gpuLogIndex;
+     NvU32               allocRefCnt; /* number of ALLOC_DEVICE calls */
++    NvBool              revoking; /* inside nvRevokeDevice() */
+     NVListRec           devListEntry;
+ 
+     /* array of gpuIds opened with nvkms_open_gpu() */
+diff --git a/src/nvidia-modeset/src/nvkms.c b/src/nvidia-modeset/src/nvkms.c
+index 4f9b65b..aa2094e 100644
+--- a/src/nvidia-modeset/src/nvkms.c
++++ b/src/nvidia-modeset/src/nvkms.c
+@@ -1103,6 +1103,15 @@ static void RevokePermissionsInternal(
+ 
+ static void RestoreConsole(NVDevEvoPtr pDevEvo)
+ {
++    /*
++     * Releasing the modeset owner during a revoke lands here. A failed
++     * restore would revoke again, free pDevEvo under the outer loop, and
++     * leave it walking freed per-open state.
++     */
++    if (pDevEvo->revoking) {
++        return;
++    }
++
+     // Try to issue a modeset and flip to the framebuffer console surface.
+     const NvBool bFail = nvkms_test_fail_alloc_core_channel(
+                      NVKMS_FAIL_ALLOC_CORE_CHANNEL_RESTORE_CONSOLE);
+@@ -1625,9 +1634,14 @@ static void DisableRemainingVblankSemControls(
+     }
+ }
+ 
+-static void FreeDeviceReference(struct NvKmsPerOpen *pOpen,
+-                                struct NvKmsPerOpenDev *pOpenDev)
++/*!
++ * \return  TRUE if this was the last reference and the device was freed.
++ */
++static NvBool FreeDeviceReference(struct NvKmsPerOpen *pOpen,
++                                  struct NvKmsPerOpenDev *pOpenDev)
+ {
++    NvBool freed;
++
+     /* Disable all client-owned vblank sync objects that still exist. */
+     DisableRemainingVblankSyncObjects(pOpen, pOpenDev);
+ 
+@@ -1640,7 +1654,8 @@ static void FreeDeviceReference(struct NvKmsPerOpen *pOpen,
+     nvEvoFreeClientSurfaces(pOpenDev->pDevEvo, pOpenDev,
+                             &pOpenDev->surfaceHandles);
+ 
+-    if (!nvFreeDevEvo(pOpenDev->pDevEvo)) {
++    freed = nvFreeDevEvo(pOpenDev->pDevEvo);
++    if (!freed) {
+         // If this pOpenDev is the modeset owner, implicitly release it.  Does
+         // nothing if this pOpenDev is not the modeset owner.
+         //
+@@ -1658,6 +1673,8 @@ static void FreeDeviceReference(struct NvKmsPerOpen *pOpen,
+     }
+ 
+     nvFreePerOpenDev(pOpen, pOpenDev);
++
++    return freed;
+ }
+ 
+ /*!
+@@ -5312,12 +5329,14 @@ void nvKmsClose(void *pOpenVoid)
+  */
+ void nvRevokeDevice(NVDevEvoPtr pDevEvo)
+ {
+-    if (pDevEvo == NULL) {
++    if (pDevEvo == NULL || pDevEvo->revoking) {
+         return;
+     }
+ 
+     struct NvKmsPerOpen *pOpen;
+ 
++    pDevEvo->revoking = TRUE;
++
+     nvListForEachEntry(pOpen, &perOpenIoctlList, perOpenIoctlListEntry) {
+         struct NvKmsPerOpenDev *pOpenDev = DevEvoToOpenDev(pOpen, pDevEvo);
+         if (pOpenDev == NULL) {
+@@ -5328,8 +5347,13 @@ void nvRevokeDevice(NVDevEvoPtr pDevEvo)
+             // by nvFreeDevEvo
+             continue;
+         }
+-        FreeDeviceReference(pOpen, pOpenDev);
++        // pDevEvo is gone once its last reference is freed.
++        if (FreeDeviceReference(pOpen, pOpenDev)) {
++            return;
++        }
+     }
++
++    pDevEvo->revoking = FALSE;
+ }
+ 
+ /*!
+diff --git a/src/nvidia/arch/nvalloc/unix/include/nv.h b/src/nvidia/arch/nvalloc/unix/include/nv.h
+index ba72129..c4bcfa0 100644
+--- a/src/nvidia/arch/nvalloc/unix/include/nv.h
++++ b/src/nvidia/arch/nvalloc/unix/include/nv.h
+@@ -1285,6 +1285,7 @@ NV_STATUS  NV_API_CALL rm_gpu_numa_online(nvidia_stack_t *, nv_state_t *);
+ NV_STATUS  NV_API_CALL rm_gpu_numa_offline(nvidia_stack_t *, nv_state_t *);
+ NvBool     NV_API_CALL rm_is_device_sequestered(nvidia_stack_t *, nv_state_t *);
+ void       NV_API_CALL rm_check_for_gpu_surprise_removal(nvidia_stack_t *, nv_state_t *);
++void       NV_API_CALL rm_hibernate_disconnect_gpu(nvidia_stack_t *, nv_state_t *);
+ NV_STATUS  NV_API_CALL rm_set_external_kernel_client_count(nvidia_stack_t *, nv_state_t *, NvBool);
+ NV_STATUS  NV_API_CALL rm_schedule_gpu_wakeup(nvidia_stack_t *, nv_state_t *);
+ NvBool     NV_API_CALL rm_disable_iomap_wc(void);
+diff --git a/src/nvidia/arch/nvalloc/unix/include/osapi.h b/src/nvidia/arch/nvalloc/unix/include/osapi.h
+index 3ff254c..9c50eb0 100644
+--- a/src/nvidia/arch/nvalloc/unix/include/osapi.h
++++ b/src/nvidia/arch/nvalloc/unix/include/osapi.h
+@@ -111,6 +111,7 @@ void       RmFreePrivateState     (nv_state_t *);
+ NvBool     RmInitAdapter          (nv_state_t *);
+ NvBool     RmPartiallyInitAdapter (nv_state_t *);
+ void       RmShutdownAdapter      (nv_state_t *);
++void       RmHibernateDisconnectGpu(nv_state_t *);
+ void       RmDisableAdapter       (nv_state_t *);
+ void       RmPartiallyDisableAdapter(nv_state_t *);
+ NV_STATUS  RmGetAdapterStatus     (nv_state_t *, NvU32 *);
+diff --git a/src/nvidia/arch/nvalloc/unix/src/osapi.c b/src/nvidia/arch/nvalloc/unix/src/osapi.c
+index 04d895e..b594c0f 100644
+--- a/src/nvidia/arch/nvalloc/unix/src/osapi.c
++++ b/src/nvidia/arch/nvalloc/unix/src/osapi.c
+@@ -5596,6 +5596,37 @@ void NV_API_CALL rm_check_for_gpu_surprise_removal(
+     NV_EXIT_RM_RUNTIME(sp,fp);
+ }
+ 
++void NV_API_CALL rm_hibernate_disconnect_gpu(
++    nvidia_stack_t *sp,
++    nv_state_t *nv
++)
++{
++    THREAD_STATE_NODE threadState;
++    void *fp;
++    NV_STATUS rmStatus;
++
++    NV_ENTER_RM_RUNTIME(sp,fp);
++    threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
++
++    // LOCK: acquire API lock.
++    if ((rmStatus = rmapiLockAcquire(RMAPI_LOCK_FLAGS_READ, RM_LOCK_MODULES_GPU)) == NV_OK)
++    {
++        OBJGPU *pGpu = NV_GET_NV_PRIV_PGPU(nv);
++
++        if ((rmStatus = rmDeviceGpuLocksAcquire(pGpu, GPUS_LOCK_FLAGS_NONE, RM_LOCK_MODULES_GPU)) == NV_OK)
++        {
++            RmHibernateDisconnectGpu(nv);
++            rmDeviceGpuLocksRelease(pGpu, GPUS_LOCK_FLAGS_NONE, NULL);
++        }
++
++        // UNLOCK: release api lock
++        rmapiLockRelease();
++    }
++
++    threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
++    NV_EXIT_RM_RUNTIME(sp,fp);
++}
++
+ NV_STATUS NV_API_CALL rm_set_external_kernel_client_count(
+     nvidia_stack_t *sp,
+     nv_state_t *pNv,
+diff --git a/src/nvidia/arch/nvalloc/unix/src/osinit.c b/src/nvidia/arch/nvalloc/unix/src/osinit.c
+index a946614..b588a1e 100644
+--- a/src/nvidia/arch/nvalloc/unix/src/osinit.c
++++ b/src/nvidia/arch/nvalloc/unix/src/osinit.c
+@@ -418,6 +418,41 @@ osHandleGpuLost
+     return NV_OK;
+ }
+ 
++/*
++ * The GSP lost power across hibernation and cannot be resumed, but the GPU
++ * still answers on the bus, so osHandleGpuLost() would not act. Mark it
++ * disconnected so RM calls and RPCs fail at once and the eGPU removal path
++ * can tear it down with clients still open.
++ */
++void RmHibernateDisconnectGpu(nv_state_t *nv)
++{
++    OBJGPU *pGpu = NV_GET_NV_PRIV_PGPU(nv);
++
++    if (pGpu == NULL || !pGpu->getProperty(pGpu, PDB_PROP_GPU_IS_CONNECTED))
++    {
++        return;
++    }
++
++    NV_DEV_PRINTF(NV_DBG_ERRORS, nv, "hibernate: GSP lost power, disconnecting GPU\n");
++
++    gpuNotifySubDeviceEvent(pGpu, NV2080_NOTIFIERS_GPU_UNAVAILABLE, NULL,
++                            0, ROBUST_CHANNEL_GPU_HAS_FALLEN_OFF_THE_BUS, 0);
++
++    gpuSetDisconnectedProperties(pGpu);
++
++    if (IS_GSP_CLIENT(pGpu))
++    {
++        KernelRc *pKernelRc = GPU_GET_KERNEL_RC(pGpu);
++
++        if (pKernelRc != NULL)
++        {
++            krcRcAndNotifyAllChannels(pGpu, pKernelRc, ROBUST_CHANNEL_GPU_HAS_FALLEN_OFF_THE_BUS, NV_FALSE);
++        }
++    }
++
++    nv->flags |= NV_FLAG_IN_SURPRISE_REMOVAL;
++}
++
+ /*!
+  * @brief Traverse bus topology till Gpu's root port.
+  * If any of the intermediate bridge has TB3 supported vendorId and hotplug
+diff --git a/src/nvidia/exports_link_command.txt b/src/nvidia/exports_link_command.txt
+index 1c434b9..54c473e 100644
+--- a/src/nvidia/exports_link_command.txt
++++ b/src/nvidia/exports_link_command.txt
+@@ -198,6 +198,7 @@
+ --undefined=nv_gpu_bind_event
+ --undefined=nv_gpu_unbind_event
+ --undefined=rm_check_for_gpu_surprise_removal
++--undefined=rm_hibernate_disconnect_gpu
+ --undefined=rm_set_external_kernel_client_count
+ --undefined=rm_schedule_gpu_wakeup
+ --undefined=rm_init_tegra_dynamic_power_management
+diff --git a/src/nvidia/src/kernel/gpu/gpu_suspend.c b/src/nvidia/src/kernel/gpu/gpu_suspend.c
+index 69f1011..e5a3350 100644
+--- a/src/nvidia/src/kernel/gpu/gpu_suspend.c
++++ b/src/nvidia/src/kernel/gpu/gpu_suspend.c
+@@ -64,6 +64,54 @@ static void _gpuGspPrepareSuspendResumeDataFailureStore(
+ static void _gpuGspUnloadRmFailureStore(
+     OBJGPU *pGpu, NV_STATUS status);
+ 
++static void
++_gpuHibernateDumpSrMeta(OBJGPU *pGpu, const char *when)
++{
++    KernelGsp   *pKernelGsp = GPU_GET_KERNEL_GSP(pGpu);
++    GspFwSRMeta *pMeta;
++    NvP64        pVa   = NvP64_NULL;
++    NvP64        pPriv = NvP64_NULL;
++    NvU32        i, nonzero = 0;
++
++    if (pKernelGsp == NULL || pKernelGsp->pSRMetaDescriptor == NULL)
++    {
++        NV_PRINTF(LEVEL_ERROR, "hibernate: SR meta %s: none\n", when);
++        return;
++    }
++
++    if (memdescMap(pKernelGsp->pSRMetaDescriptor, 0,
++                   memdescGetSize(pKernelGsp->pSRMetaDescriptor),
++                   NV_TRUE, NV_PROTECT_READABLE, &pVa, &pPriv) != NV_OK)
++    {
++        NV_PRINTF(LEVEL_ERROR, "hibernate: SR meta %s: map failed\n", when);
++        return;
++    }
++
++    pMeta = (GspFwSRMeta *)NvP64_VALUE(pVa);
++    for (i = 0; i < NV_ARRAY_ELEMENTS(pMeta->internal); i++)
++    {
++        if (pMeta->internal[i] != 0)
++            nonzero++;
++    }
++
++    NV_PRINTF(LEVEL_ERROR,
++              "hibernate: SR meta %s: at 0x%llx magic 0x%llx rev 0x%llx data 0x%llx size 0x%llx flags 0x%x subrev 0x%x internal nonzero %u [0x%x 0x%x 0x%x 0x%x]\n",
++              when, memdescGetPhysAddr(pKernelGsp->pSRMetaDescriptor, AT_GPU, 0),
++              pMeta->magic, pMeta->revision,
++              pMeta->sysmemAddrOfSuspendResumeData, pMeta->sizeOfSuspendResumeData,
++              pMeta->flags, pMeta->subrevision, nonzero,
++              pMeta->internal[0], pMeta->internal[1],
++              pMeta->internal[2], pMeta->internal[3]);
++    NV_PRINTF(LEVEL_ERROR,
++              "hibernate: SR regions nonWprHeap 0x%llx+0x%llx frts 0x%llx+0x%llx\n",
++              pKernelGsp->srRegionsInfo.nonWprHeapOffset,
++              (NvU64)pKernelGsp->srRegionsInfo.nonWprHeapSize,
++              pKernelGsp->srRegionsInfo.frtsOffset,
++              (NvU64)pKernelGsp->srRegionsInfo.frtsSize);
++
++    memdescUnmap(pKernelGsp->pSRMetaDescriptor, NV_TRUE, pVa, pPriv);
++}
++
+ // XXX Needs to be further cleaned up. No new code should be placed in this
+ // routine. Please use the per-engine StateLoad() and StateUnload() routines
+ // instead
+@@ -134,6 +182,11 @@ gpuPowerManagementEnter(OBJGPU *pGpu, NvU32 newLevel, NvU32 flags)
+             goto done;
+         }
+ 
++        if (unloadMode == KGSP_UNLOAD_MODE_SR_SUSPEND)
++        {
++            _gpuHibernateDumpSrMeta(pGpu, "after unload");
++        }
++
+         if (!IS_GPU_GC6_STATE_ENTERING(pGpu))
+         {
+             kpmuFreeLibosLoggingStructures(pGpu, GPU_GET_KERNEL_PMU(pGpu));
+@@ -261,6 +314,11 @@ gpuPowerManagementResume(OBJGPU *pGpu, NvU32 oldLevel, NvU32 flags)
+             libosLogUpdateTimerDelta(&pKernelGsp->logDecode, pTmr->sysTimerOffsetNs);
+         }
+ 
++        if (bootMode == KGSP_BOOT_MODE_SR_RESUME)
++        {
++            _gpuHibernateDumpSrMeta(pGpu, "before resume boot");
++        }
++
+         status = kgspPrepareForBootstrap_HAL(pGpu, pKernelGsp, bootMode);
+         if (status != NV_OK)
+         {
+diff --git a/src/nvidia/src/kernel/gpu/gsp/arch/hopper/kernel_gsp_gh100.c b/src/nvidia/src/kernel/gpu/gsp/arch/hopper/kernel_gsp_gh100.c
+index 557ac8c..7c951a8 100644
+--- a/src/nvidia/src/kernel/gpu/gsp/arch/hopper/kernel_gsp_gh100.c
++++ b/src/nvidia/src/kernel/gpu/gsp/arch/hopper/kernel_gsp_gh100.c
+@@ -1045,6 +1045,13 @@ kgspBootstrap_GH100
+                   kflcnRegRead_HAL(pGpu, pKernelFalcon, NV_PFALCON_FALCON_MAILBOX0));
+         NV_PRINTF(LEVEL_ERROR, "NV_PGSP_FALCON_MAILBOX1 = 0x%x\n",
+                   kflcnRegRead_HAL(pGpu, pKernelFalcon, NV_PFALCON_FALCON_MAILBOX1));
++        NV_PRINTF(LEVEL_ERROR, "hibernate: bootMode 0x%x FMC error 0x%x riscv active %d\n",
++                  bootMode, gpuGetGspFmcErrorCode_HAL(pGpu),
++                  kflcnIsRiscvActive_HAL(pGpu, pKernelFalcon));
++        if (pKernelSec2 != NULL)
++        {
++            ksec2DumpDebugState_HAL(pGpu, pKernelSec2);
++        }
+         return status;
+     }
+     else if (gpuCheckGspFmcErrorCode_HAL(pGpu))
+diff --git a/src/nvidia/src/kernel/gpu/mem_mgr/mem_mgr_pwr_mgmt.c b/src/nvidia/src/kernel/gpu/mem_mgr/mem_mgr_pwr_mgmt.c
+index c3c35fe..e3fd968 100644
+--- a/src/nvidia/src/kernel/gpu/mem_mgr/mem_mgr_pwr_mgmt.c
++++ b/src/nvidia/src/kernel/gpu/mem_mgr/mem_mgr_pwr_mgmt.c
+@@ -62,6 +62,36 @@ memmgrSavePowerMgmtState_KERNEL
+             NV_PRINTF(LEVEL_INFO, "Init SC7 SR\n");
+             return (memmgrSc7SrInitGsp_HAL(pGpu, pMemoryManager));
+         }
++
++        //
++        // GB20B has the GB10B carveout but no SC7 property. A power-losing
++        // suspend (SR_SUSPEND) still needs GSP-RM to know where the SR
++        // metadata lives, or the SR_RESUME boot has nothing to restore.
++        //
++        if (IS_GSP_CLIENT(pGpu) &&
++            pGpu->getProperty(pGpu, PDB_PROP_GPU_PREINITIALIZED_WPR_REGION) &&
++            GPU_GET_KERNEL_GSP(pGpu)->pSRMetaDescriptor != NULL)
++        {
++            KernelGsp *pKernelGsp = GPU_GET_KERNEL_GSP(pGpu);
++            RM_API    *pRmApi     = GPU_GET_PHYSICAL_RMAPI(pGpu);
++            NV2080_CTRL_INTERNAL_FBSR_INIT_PARAMS params;
++
++            portMemSet(&params, 0, sizeof(params));
++            params.hClient    = pMemoryManager->hClient;
++            params.hSysMem    = NV01_NULL_OBJECT;
++            params.bEnteringGcoffState = NV_FALSE;
++            params.sysmemAddrOfSuspendResumeData =
++                memdescGetPhysAddr(pKernelGsp->pSRMetaDescriptor, AT_GPU, 0);
++
++            rmStatus = pRmApi->Control(pRmApi,
++                                       pGpu->hInternalClient,
++                                       pGpu->hInternalSubdevice,
++                                       NV2080_CTRL_CMD_INTERNAL_FBSR_INIT,
++                                       &params,
++                                       sizeof(params));
++            NV_PRINTF(LEVEL_ERROR, "hibernate: zero-FB SR init at 0x%llx returned 0x%x\n",
++                      params.sysmemAddrOfSuspendResumeData, rmStatus);
++        }
+         return NV_OK;
+     }
+ 

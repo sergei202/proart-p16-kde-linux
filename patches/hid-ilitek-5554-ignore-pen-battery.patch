@@ -1,0 +1,29 @@
+diff --git a/drivers/hid/hid-ids.h b/drivers/hid/hid-ids.h
+--- a/drivers/hid/hid-ids.h
++++ b/drivers/hid/hid-ids.h
+@@ -696,6 +696,7 @@
+ 
+ #define USB_VENDOR_ID_ILITEK		0x222a
+ #define USB_DEVICE_ID_ILITEK_MULTITOUCH	0x0001
++#define I2C_DEVICE_ID_ILITEK_PROART_P16	0x5554
+ 
+ #define USB_VENDOR_ID_INTEL_0		0x8086
+ #define USB_VENDOR_ID_INTEL_1		0x8087
+diff --git a/drivers/hid/hid-input.c b/drivers/hid/hid-input.c
+--- a/drivers/hid/hid-input.c
++++ b/drivers/hid/hid-input.c
+@@ -401,6 +401,14 @@
+ 	 */
+ 	{ HID_I2C_DEVICE(USB_VENDOR_ID_ELAN, HID_ANY_ID), HID_BATTERY_QUIRK_DYNAMIC },
+ 	{ HID_USB_DEVICE(USB_VENDOR_ID_ELAN, HID_ANY_ID), HID_BATTERY_QUIRK_DYNAMIC },
++	/*
++	 * ILITEK 222A:5554 is the ProArt P16 touchscreen. The pen
++	 * collection always advertises a battery, which stays at 0%
++	 * when no stylus is present. Ignore that supply. Touch and
++	 * pen input are unchanged.
++	 */
++	{ HID_I2C_DEVICE(USB_VENDOR_ID_ILITEK, I2C_DEVICE_ID_ILITEK_PROART_P16),
++	  HID_BATTERY_QUIRK_IGNORE },
+ 	{}
+ };
+ 

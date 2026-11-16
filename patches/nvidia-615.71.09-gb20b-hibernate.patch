@@ -1,6 +1,277 @@
---- a/nvidia/nv.c
-+++ b/nvidia/nv.c
-@@ -4640,16 +4640,26 @@
+diff -ruN a/common/inc/nv.h b/common/inc/nv.h
+--- a/common/inc/nv.h	2026-11-16 10:22:09.449725292 -0600
++++ b/common/inc/nv.h	2026-11-16 10:22:09.451010137 -0600
+@@ -1287,6 +1287,7 @@
+ NV_STATUS  NV_API_CALL rm_gpu_numa_offline(nvidia_stack_t *, nv_state_t *);
+ NvBool     NV_API_CALL rm_is_device_sequestered(nvidia_stack_t *, nv_state_t *);
+ void       NV_API_CALL rm_check_for_gpu_surprise_removal(nvidia_stack_t *, nv_state_t *);
++void       NV_API_CALL rm_hibernate_disconnect_gpu(nvidia_stack_t *, nv_state_t *);
+ NV_STATUS  NV_API_CALL rm_set_external_kernel_client_count(nvidia_stack_t *, nv_state_t *, NvBool);
+ NV_STATUS  NV_API_CALL rm_schedule_gpu_wakeup(nvidia_stack_t *, nv_state_t *);
+ NvBool     NV_API_CALL rm_disable_iomap_wc(void);
+diff -ruN a/nvidia/nv.c b/nvidia/nv.c
+--- a/nvidia/nv.c	2026-11-16 10:22:09.470558680 -0600
++++ b/nvidia/nv.c	2026-11-16 10:22:09.473594240 -0600
+@@ -22,6 +22,8 @@
+  */
+ 
+ #include <linux/module.h>  // for MODULE_FIRMWARE
++#include <linux/fs.h>
++#include <linux/efi.h>
+ 
+ // must precede "nv.h" and "nv-firmware.h" includes
+ #define NV_FIRMWARE_FOR_NAME(name)  "nvidia/" NV_VERSION_STRING "/" name ".bin"
+@@ -135,9 +137,11 @@
+ #if defined(NV_MODULE_IMPORT_NS_TAKES_CONSTANT)
+ MODULE_IMPORT_NS(DMA_BUF);
+ MODULE_IMPORT_NS(CXL);
++MODULE_IMPORT_NS(EFIVAR);
+ #else
+ MODULE_IMPORT_NS("DMA_BUF");
+ MODULE_IMPORT_NS("CXL");
++MODULE_IMPORT_NS("EFIVAR");
+ #endif  // defined(NV_MODULE_IMPORT_NS_TAKES_CONSTANT)
+ #endif  // defined(MODULE_IMPORT_NS)
+ 
+@@ -4625,6 +4629,237 @@
+ }
+ 
+ /*
++ * Set once the hibernate notifier has suspended the GPU. .freeze must not
++ * enter RM: hibernate freezes filesystems first, and the standby call blocks
++ * there. The resume kernel's quiesce .freeze is the same callback.
++ */
++static NvBool nv_hibernation_snapshot = NV_FALSE;
++static NvBool nv_hibernation_uvm_suspended = NV_FALSE;
++/*
++ * Set only from .restore, which runs in the resumed image. The abort path
++ * never calls .restore, so PM_POST_HIBERNATION can tell a powered-off GPU
++ * from one that STANDBY parked and that nvidia_resume() can still wake.
++ */
++static NvBool nv_hibernation_restore = NV_FALSE;
++
++static NV_STATUS nvidia_suspend(struct device *, nv_pm_action_t, NvBool);
++static NV_STATUS nvidia_resume(struct device *, nv_pm_action_t);
++static int __maybe_unused nv_hibernate_reinit_gpu(struct device *dev);
++
++/*
++ * The file write only works once the real root is mounted and thawed.
++ * The EFI variable also records the step, including from .restore, where
++ * the filesystem is still frozen and a disk write can wait on the NVMe.
++ * HibernateStep-7a9c3e21-4b18-4d55-9f60-1c8e5d2a6b44
++ */
++static efi_char16_t nv_hibernation_efi_name[] = {
++    'H', 'i', 'b', 'e', 'r', 'n', 'a', 't', 'e', 'S', 't', 'e', 'p', 0
++};
++static efi_guid_t nv_hibernation_efi_guid =
++    EFI_GUID(0x7a9c3e21, 0x4b18, 0x4d55,
++             0x9f, 0x60, 0x1c, 0x8e, 0x5d, 0x2a, 0x6b, 0x44);
++
++static void nv_hibernate_efi(const char *step)
++{
++    efi_status_t status;
++    u32 attr = EFI_VARIABLE_NON_VOLATILE |
++               EFI_VARIABLE_BOOTSERVICE_ACCESS |
++               EFI_VARIABLE_RUNTIME_ACCESS;
++
++    hibernation_progress(step);
++
++    if (!efi_enabled(EFI_RUNTIME_SERVICES))
++        return;
++
++    status = efivar_set_variable(nv_hibernation_efi_name,
++                                 &nv_hibernation_efi_guid, attr,
++                                 strlen(step) + 1, (void *)step);
++    nv_printf(NV_DBG_ERRORS, "NVRM: hibernate efi %s 0x%lx\n",
++              step, (unsigned long)status);
++}
++
++static void nv_hibernate_mark_path(const char *path, const char *step)
++{
++    struct file *file;
++    loff_t pos = 0;
++    char buf[96];
++    int len;
++
++    nv_printf(NV_DBG_ERRORS, "NVRM: hibernate %s\n", step);
++    nv_hibernate_efi(step);
++
++    if (current->fs == NULL)
++        return;
++
++    len = scnprintf(buf, sizeof(buf), "%s\n", step);
++    file = filp_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
++    if (IS_ERR(file))
++        return;
++
++    kernel_write(file, buf, len, &pos);
++    vfs_fsync(file, 1);
++    filp_close(file, NULL);
++}
++
++static void nv_hibernate_mark(const char *step)
++{
++    nv_hibernate_mark_path("/var/log/hibernate-gpu-step", step);
++}
++
++static NV_STATUS nv_hibernate_transition_devices(nv_pm_action_t pm_action)
++{
++    nv_linux_state_t *nvl;
++    NV_STATUS status = NV_OK;
++
++    LOCK_NV_LINUX_DEVICES();
++    for (nvl = nv_linux_devices; nvl != NULL; nvl = nvl->next)
++    {
++        if (pm_action == NV_PM_ACTION_RESUME)
++            status = nvidia_resume(nvl->dev, pm_action);
++        else
++            status = nvidia_suspend(nvl->dev, pm_action, NV_FALSE);
++
++        if (status != NV_OK)
++            break;
++    }
++    UNLOCK_NV_LINUX_DEVICES();
++
++    return status;
++}
++
++/*
++ * nvidia_resume() without ldata_lock held across nvKmsResume(). If the
++ * core channel cannot be allocated, nvResumeDevEvo() revokes the device,
++ * and nvidia_dev_put() then waits for ldata_lock: the 21:00 resume
++ * deadlocked there with RM already resumed.
++ */
++static void __maybe_unused nv_hibernate_resume_gpu(nv_linux_state_t *nvl)
++{
++    nv_state_t *nv = NV_STATE_PTR(nvl);
++    NV_STATUS status = NV_OK;
++    NvBool resumed = NV_FALSE;
++
++    nv_hibernate_efi("restore resume");
++
++    down(&nvl->ldata_lock);
++    if ((nv->flags & NV_FLAG_SUSPENDED) != 0)
++    {
++        if (nvl->suspend_count != 0)
++        {
++            nvl->suspend_count--;
++        }
++        else
++        {
++            status = nv_power_management(nv, NV_PM_ACTION_RESUME);
++            if (status == NV_OK)
++            {
++                nv->flags &= ~NV_FLAG_SUSPENDED;
++                resumed = NV_TRUE;
++            }
++        }
++    }
++    up(&nvl->ldata_lock);
++
++    nv_printf(NV_DBG_ERRORS, "NVRM: hibernate restore rm 0x%x\n", status);
++    nv_hibernate_efi(status == NV_OK ? "restore rm done" : "restore rm failed");
++
++    if (resumed)
++    {
++        nv_hibernate_efi("restore modeset");
++        nvidia_modeset_resume(nv->gpu_id);
++        nv_hibernate_efi("restore modeset done");
++    }
++}
++
++/*
++ * The GSP cannot come back after the power-off. GSP-RM refuses the SR init
++ * for GB20B (FBSR_INIT returns NV_ERR_OBJECT_NOT_FOUND), so SR_RESUME times
++ * out at lockdown release, and STANDBY's WPR carveout is not in the image.
++ * A cold GSP boot works, so treat the GPU as surprise-removed and probe it
++ * again. Open clients keep the old state until they close, as for an eGPU.
++ */
++static struct pci_dev *nv_hibernate_replug_pdev;
++
++static void nv_hibernate_replug_fn(struct work_struct *work)
++{
++    struct pci_dev *pci_dev = nv_hibernate_replug_pdev;
++    nv_linux_state_t *nvl;
++    int ret;
++
++    nv_hibernate_replug_pdev = NULL;
++    if (pci_dev == NULL)
++        return;
++
++    nv_hibernate_mark("replug unbind");
++    device_lock(&pci_dev->dev);
++    nvl = pci_get_drvdata(pci_dev);
++    if (nvl != NULL)
++    {
++        nv_state_t *nv = NV_STATE_PTR(nvl);
++
++        nv->is_external_gpu = NV_TRUE;
++    }
++    device_unlock(&pci_dev->dev);
++    device_release_driver(&pci_dev->dev);
++
++    nv_hibernate_mark("replug bind");
++    ret = device_attach(&pci_dev->dev);
++    nv_printf(NV_DBG_ERRORS, "NVRM: hibernate replug bind returned %d\n", ret);
++    nv_hibernate_mark(ret > 0 ? "replug done" : "replug failed");
++
++    pci_dev_put(pci_dev);
++}
++
++static DECLARE_DELAYED_WORK(nv_hibernate_replug_work, nv_hibernate_replug_fn);
++
++static void nv_hibernate_disconnect_gpu(nv_linux_state_t *nvl)
++{
++    nv_state_t *nv = NV_STATE_PTR(nvl);
++    nvidia_stack_t *sp = NULL;
++
++    nv_hibernate_efi("restore disconnect");
++    if (nv_kmem_cache_alloc_stack(&sp) != 0)
++    {
++        nv_hibernate_efi("restore disconnect failed");
++        return;
++    }
++    rm_hibernate_disconnect_gpu(sp, nv);
++    nv_kmem_cache_free_stack(sp);
++
++    down(&nvl->ldata_lock);
++    nv->flags &= ~NV_FLAG_SUSPENDED;
++    nvl->suspend_count = 0;
++    up(&nvl->ldata_lock);
++
++    down(&nvl->mmap_lock);
++    nv_revoke_gpu_mappings_locked(nv);
++    up(&nvl->mmap_lock);
++
++    /*
++     * nvAllocCoreChannelEvo() fails on the disconnected GPU and
++     * nvResumeDevEvo() revokes the device. The probe below must not find
++     * the old NVDevEvoRec under the same gpu_id.
++     */
++    nv_hibernate_efi("restore modeset");
++    nvidia_modeset_resume(nv->gpu_id);
++    nv_hibernate_efi("restore modeset done");
++
++    nv_hibernate_replug_pdev = pci_dev_get(nvl->pci_dev);
++    schedule_delayed_work(&nv_hibernate_replug_work, HZ);
++}
++
++static void nv_hibernate_undo(void)
++{
++    nv_hibernate_transition_devices(NV_PM_ACTION_RESUME);
++    if (nv_hibernation_uvm_suspended)
++    {
++        nv_uvm_resume();
++        nv_hibernation_uvm_suspended = NV_FALSE;
++    }
++    nv_hibernation_snapshot = NV_FALSE;
++}
++
++/*
+  * PM notifier for automatic suspend/resume functionality
+  */
+ static int nv_pm_notifier(struct notifier_block *nb, unsigned long event, void *unused)
+@@ -4640,16 +4875,93 @@
          break;
  
      case PM_HIBERNATION_PREPARE:
@@ -8,14 +279,46 @@
 -        name = "hibernate";
 -        break;
 +        /*
-+         * nv_set_system_power_state(HIBERNATE) enters RM and, on GB20B,
-+         * the GSP teardown times out. arm-smmu-v3 then raises a global
-+         * error that does not clear, and that IRQ storm is the hard lock.
-+         * This runs before user processes are frozen, which is why the
-+         * machine dies with the screen already blank and no image written.
-+         * Video memory is system RAM, so the snapshot keeps it.
++         * Suspend here, before filesystems_freeze(): RM work from .freeze
++         * never returned and no image was written. Use HIBERNATE, not
++         * STANDBY. STANDBY unloads the GSP in SR_WITH_WPR_IN_SYSMEM mode,
++         * which leaves the GSP state in the firmware WPR carveout. That
++         * carveout is not in the image, and the 20:36 resume timed out in
++         * kgspWaitForRmResumeDone (bootMode 0x3). HIBERNATE saves the SR
++         * data to ordinary memory first. /proc/driver/nvidia/suspend is
++         * not created while NVreg_UseKernelSuspendNotifiers is set, so
++         * this is the only path.
 +         */
-+        nv_printf(NV_DBG_ERRORS, "NVRM: skipping GPU hibernate notifier\n");
++        nv_hibernation_snapshot = NV_TRUE;
++        nv_printf(NV_DBG_ERRORS, "NVRM: hibernate uvm suspend\n");
++        status = nv_uvm_suspend();
++        nv_printf(NV_DBG_ERRORS, "NVRM: hibernate uvm suspend returned 0x%x\n", status);
++        if (status != NV_OK)
++        {
++            nv_hibernation_snapshot = NV_FALSE;
++            return NOTIFY_BAD;
++        }
++        nv_hibernation_uvm_suspended = NV_TRUE;
++
++        nv_hibernate_efi("gpu hibernate");
++        status = nv_hibernate_transition_devices(NV_PM_ACTION_HIBERNATE);
++        nv_printf(NV_DBG_ERRORS, "NVRM: hibernate GPU hibernate returned 0x%x\n", status);
++        if (status != NV_OK)
++        {
++            nv_hibernate_undo();
++            return NOTIFY_BAD;
++        }
++        nv_hibernate_mark("gpu saved");
++        return NOTIFY_OK;
++
++    case PM_RESTORE_PREPARE:
++        /*
++         * Boot kernel, before the image is read. / is the initrd, so the
++         * step file that survives is on the real root at /sysroot.
++         */
++        nv_hibernate_efi("boot resume");
++        nv_hibernate_mark_path("/sysroot/var/log/hibernate-gpu-step",
++                               "boot resume");
 +        return NOTIFY_OK;
  
      case PM_POST_SUSPEND:
@@ -25,13 +328,48 @@
          break;
  
 +    case PM_POST_HIBERNATION:
-+        nv_printf(NV_DBG_ERRORS, "NVRM: skipping GPU hibernate resume notifier\n");
++        /*
++         * Restored image: .restore returned without touching the GPU.
++         * Userspace is thawed. The SMMUs were reprogrammed in
++         * restore_noirq, so the GSP can DMA again.
++         */
++        if (nv_hibernation_restore)
++        {
++            nv_linux_state_t *nvl;
++
++            /* find_gpu_id() takes this lock again from a device revoke. */
++            LOCK_NV_LINUX_DEVICES();
++            nvl = nv_linux_devices;
++            UNLOCK_NV_LINUX_DEVICES();
++            if (nvl != NULL)
++                nv_hibernate_disconnect_gpu(nvl);
++            if (nv_hibernation_uvm_suspended)
++            {
++                nv_hibernate_efi("restore uvm");
++                nv_uvm_resume();
++                nv_hibernation_uvm_suspended = NV_FALSE;
++                nv_hibernate_efi("restore uvm done");
++            }
++
++            nv_hibernation_restore = NV_FALSE;
++            nv_hibernation_snapshot = NV_FALSE;
++            return NOTIFY_OK;
++        }
++
++        nv_printf(NV_DBG_ERRORS, "NVRM: hibernate post resume\n");
++        nv_hibernate_transition_devices(NV_PM_ACTION_RESUME);
++        if (nv_hibernation_uvm_suspended)
++        {
++            nv_uvm_resume();
++            nv_hibernation_uvm_suspended = NV_FALSE;
++        }
++        nv_hibernation_snapshot = NV_FALSE;
 +        return NOTIFY_OK;
 +
      default:
          return NOTIFY_DONE;
      }
-@@ -5201,14 +5211,14 @@
+@@ -5201,20 +5513,116 @@
      struct device *dev
  )
  {
@@ -44,13 +382,334 @@
 -
 -    return (status == NV_OK) ? 0 : -EIO;
 +    /*
-+     * Do not call nvidia_suspend() here. Both HIBERNATE and STANDBY
-+     * enter rm_power_management(), and on GB20B that path times out in
-+     * the GSP and livelocks arm-smmu-v3. The PCI freeze_noirq callback
-+     * still saves config space. The GPU's memory is system RAM.
++     * The notifier already suspended the GPU, or this is the resume
++     * kernel quiescing devices before it overwrites itself. Entering RM
++     * from here blocked until the machine was power-cycled, and no image
++     * was written. NV_FLAG_SUSPENDED is already set, so a second
++     * nvidia_suspend() would only bump the suspend count.
 +     */
-+    nv_printf(NV_DBG_ERRORS, "NVRM: skipping GPU freeze during hibernation\n");
 +    return 0;
  }
  
  int nv_pmops_thaw(
+     struct device *dev
+ )
+ {
++    /*
++     * Leave the GPU suspended. Thaw runs while the filesystem is still
++     * frozen, and the image already contains the suspended GPU. The
++     * abort path resumes it from PM_POST_HIBERNATION, after the
++     * filesystem is thawed.
++     */
++    return 0;
++}
++
++/*
++ * The image was suspended with STANDBY, then the machine lost power.
++ * nvidia_resume() waits for the GSP that STANDBY parked, and that wait
++ * does not return once the GPU has been powered off. Boot the adapter
++ * again instead. rm_shutdown_adapter() is not used: it asks the GSP to
++ * tear down, and that request is what livelocks arm-smmu-v3. Do not FLR
++ * this GPU; that reset reboots the machine.
++ *
++ * Called from PM_POST_HIBERNATION, after the filesystem is thawed, so
++ * the marks reach disk and request_firmware can read the GSP image.
++ */
++static int __maybe_unused nv_hibernate_reinit_gpu(struct device *dev)
++{
++    nv_linux_state_t *nvl;
++    nv_state_t *nv;
++    nvidia_stack_t *sp = NULL;
++    int qstatus;
++
++    if (dev_is_pci(dev))
++        nvl = pci_get_drvdata(to_pci_dev(dev));
++    else
++        nvl = dev_get_drvdata(dev);
++    nv = NV_STATE_PTR(nvl);
++
++    /*
++     * Banner and EFI only. The step-file write after this mark did not
++     * return on kernel #8: the EFI variable became "restore reinit" and
++     * /var/log/hibernate-gpu-step stayed "standby saved".
++     */
++    nv_hibernate_efi("restore reinit");
++    nv->flags &= ~NV_FLAG_SUSPENDED;
++
++    /*
++     * FLR of this iGPU reset the machine. The 20:44 resume fsynced
++     * "restore flr" and the next boot was a warm reset, clock intact.
++     */
++    nv_hibernate_efi("restore flr skipped");
++
++    /*
++     * STANDBY already stopped this queue. stop is a no-op if it is
++     * already stopped. init memsets the queue, so it must not be live.
++     */
++    nv_kthread_q_stop(&nvl->bottom_half_q);
++    nv_kthread_q_item_init(&nvl->bottom_half_q_item,
++                           nvidia_isr_bh_unlocked, (void *)nv);
++    nv_hibernate_efi("restore queue");
++    qstatus = nv_kthread_q_init(&nvl->bottom_half_q, nv_device_name);
++    nv_printf(NV_DBG_ERRORS, "NVRM: hibernate restore queue %d\n", qstatus);
++
++    if (nv_kmem_cache_alloc_stack(&sp) != 0)
++    {
++        nv_printf(NV_DBG_ERRORS, "NVRM: hibernate restore no stack\n");
++        return -ENOMEM;
++    }
++
++    down(&nvl->ldata_lock);
++    nv->flags &= ~NV_FLAG_INITIALIZED;
++    nv_hibernate_efi("restore init");
++    if (!rm_init_adapter(sp, nv))
++    {
++        nv_hibernate_efi("restore init failed");
++        up(&nvl->ldata_lock);
++    }
++    else
++    {
++        nv->flags |= NV_FLAG_INITIALIZED;
++        up(&nvl->ldata_lock);
++        /*
++         * nvKmsResume() takes the modeset lock. Userspace is already
++         * thawed, so do not hold ldata_lock across that call.
++         */
++        nv_hibernate_efi("restore init done");
++        nvidia_modeset_resume(nv->gpu_id);
++        nv_hibernate_efi("restore modeset done");
++    }
++
++    nv_kmem_cache_free_stack(sp);
++
++    if (nv_hibernation_uvm_suspended)
++    {
++        nv_hibernate_efi("restore uvm");
++        nv_uvm_resume();
++        nv_hibernation_uvm_suspended = NV_FALSE;
++        nv_hibernate_efi("restore uvm done");
++    }
++
++    nv_hibernate_efi("restore reinit done");
+     return 0;
+ }
+ 
+@@ -5224,7 +5632,27 @@
+ {
+     NV_STATUS status;
+ 
++    /*
++     * Runs before userspace is thawed, with kernel threads still frozen.
++     * nvKmsResume() from here blanked the panel and did not return. Leave
++     * the GPU suspended. DRM commits fail until PM_POST_HIBERNATION wakes
++     * RM and then resumes modeset.
++     */
++    if (nv_hibernation_snapshot)
++    {
++        nv_hibernation_restore = NV_TRUE;
++        nv_hibernate_efi("restore deferred");
++        nv_printf(NV_DBG_ERRORS, "NVRM: hibernate restore deferred\n");
++        return 0;
++    }
++
++    nv_printf(NV_DBG_ERRORS, "NVRM: hibernate restore\n");
+     status = nvidia_resume(dev, NV_PM_ACTION_RESUME);
++    if (nv_hibernation_uvm_suspended)
++    {
++        nv_uvm_resume();
++        nv_hibernation_uvm_suspended = NV_FALSE;
++    }
+     return (status == NV_OK) ? 0 : -EIO;
+ }
+ 
+@@ -5232,6 +5660,20 @@
+     struct device *dev
+ )
+ {
++    struct pci_dev *pci_dev;
++
++    if (!dev_is_pci(dev))
++        return 0;
++
++    /*
++     * pci_pm_poweroff() has cleared state_saved. Saving it here makes
++     * pci_pm_poweroff_noirq() skip pci_prepare_to_sleep(). That D3
++     * transition runs after swsusp_write() has marked the image valid,
++     * and on this GPU it does not return.
++     */
++    pci_dev = to_pci_dev(dev);
++    pci_save_state(pci_dev);
++    nv_printf(NV_DBG_ERRORS, "NVRM: skipping GPU D3 at hibernate poweroff\n");
+     return 0;
+ }
+ 
+@@ -5512,7 +5954,10 @@
+ 
+     if (!reset_aware)
+     {
+-        WARN_ON(rm_set_external_kernel_client_count(sp, NV_STATE_PTR(nvl), NV_FALSE) != NV_OK);
++        nv_state_t *nv = NV_STATE_PTR(nvl);
++        NV_STATUS status = rm_set_external_kernel_client_count(sp, nv, NV_FALSE);
++
++        WARN_ON(status != NV_OK && !(nv->flags & NV_FLAG_IN_SURPRISE_REMOVAL));
+     }
+ 
+     up(&nvl->ldata_lock);
+diff -ruN a/nvidia/nv-procfs.c b/nvidia/nv-procfs.c
+--- a/nvidia/nv-procfs.c	2026-11-16 10:22:09.493558622 -0600
++++ b/nvidia/nv-procfs.c	2026-11-16 10:22:09.497526548 -0600
+@@ -691,7 +691,14 @@
+     }
+     else if (strcasecmp(kbuf, "hibernate") == 0)
+     {
+-        power_state = NV_POWER_STATE_IN_HIBERNATE;
++        /*
++         * nvidia-hibernate.service writes this before the kernel enters
++         * hibernation. IN_HIBERNATE makes a later STANDBY freeze take the
++         * GSP teardown that livelocks arm-smmu-v3. Standby is the
++         * transition s2idle uses.
++         */
++        nv_printf(NV_DBG_ERRORS, "NVRM: procfs hibernate redirected to standby\n");
++        power_state = NV_POWER_STATE_IN_STANDBY;
+     }
+     else if (strcasecmp(kbuf, "resume") == 0)
+     {
+diff -ruN a/nvidia-drm/nvidia-drm-drv.c b/nvidia-drm/nvidia-drm-drv.c
+--- a/nvidia-drm/nvidia-drm-drv.c	2026-11-16 10:22:09.516349508 -0600
++++ b/nvidia-drm/nvidia-drm-drv.c	2026-11-16 10:22:09.518945310 -0600
+@@ -95,6 +95,7 @@
+ #include <drm/drm_gem.h>
+ #include <drm/drm_auth.h>
+ #include <drm/drm_atomic_helper.h>
++#include <drm/drm_managed.h>
+ 
+ static int nv_drm_revoke_modeset_permission(struct drm_device *dev,
+                                             struct drm_file *filep,
+@@ -2270,18 +2271,50 @@
+     nv_drm_free(nv_dev);
+ }
+ 
++static void nv_drm_dev_release_action(struct drm_device *dev, void *data)
++{
++    struct nv_drm_device *nv_dev = data;
++
++    nv_drm_dev_unload(dev);
++    nv_drm_free(nv_dev);
++}
++
+ /*
+  * Unregister a single NVIDIA DRM device.
++ *
++ * Clients can still hold the device open: the GPU is removed and probed
++ * again after hibernation with the compositor running. Their framebuffers
++ * and GEM objects are freed on close and use nv_dev, so the unload waits
++ * for the last reference.
+  */
+ void nv_drm_remove(NvU32 gpuId)
+ {
+     struct nv_drm_device *nv_dev = nv_drm_find_and_remove_device(gpuId);
++    struct drm_device *dev;
+ 
+-    if (nv_dev) {
+-        NV_DRM_DEV_LOG_INFO(nv_dev, "Removing device");
+-        drm_dev_unplug(nv_dev->dev);
++    if (!nv_dev) {
++        return;
++    }
++
++    dev = nv_dev->dev;
++    NV_DRM_DEV_LOG_INFO(nv_dev, "Removing device, %d open",
++                        atomic_read(&dev->open_count));
++
++    if (drm_core_check_feature(dev, DRIVER_MODESET)) {
++        atomic_set(&nv_dev->enable_event_handling, false);
++        cancel_delayed_work_sync(&nv_dev->hotplug_event_work);
++    }
++    drm_dev_unplug(dev);
++    if (dev->mode_config.poll_enabled) {
++        drm_kms_helper_poll_disable(dev);
++    }
++
++    if (drmm_add_action(dev, nv_drm_dev_release_action, nv_dev) != 0) {
+         nv_drm_dev_destroy(nv_dev);
++        return;
+     }
++
++    drm_dev_put(dev);
+ }
+ 
+ /*
+@@ -2341,6 +2374,13 @@
+  * (or fbdev helper functions) will restore the appropriate mode on resume.
+  *
+  */
++static NvBool nv_drm_hibernate_block = NV_FALSE;
++
++NvBool nv_drm_modeset_blocked(void)
++{
++    return nv_drm_hibernate_block;
++}
++
+ void nv_drm_suspend_resume(NvBool suspend)
+ {
+     static NvU32 nv_drm_suspend_count = 0;
+@@ -2359,6 +2399,11 @@
+         if (nv_drm_suspend_count++ > 0) {
+             goto done;
+         }
++        /*
++         * nvKmsSuspend() frees the flip state. A commit that races the
++         * resume oopses in nvUpdateFlipEvoHwState(). Fail it instead.
++         */
++        nv_drm_hibernate_block = NV_TRUE;
+     } else {
+         BUG_ON(nv_drm_suspend_count == 0);
+ 
+@@ -2416,6 +2461,14 @@
+         }
+     }
+ 
++    /*
++     * Stay blocked from nvKmsSuspend() until nvKmsResume() has rebuilt
++     * the flip state. Clearing this on the suspend path let KWin commit
++     * into the freed state and oops in nvUpdateFlipEvoHwState().
++     */
++    if (!suspend)
++        nv_drm_hibernate_block = NV_FALSE;
++
+ done:
+     mutex_unlock(&dev_list_mutex);
+ }
+diff -ruN a/nvidia-drm/nvidia-drm-drv.h b/nvidia-drm/nvidia-drm-drv.h
+--- a/nvidia-drm/nvidia-drm-drv.h	2026-11-16 10:22:09.535734083 -0600
++++ b/nvidia-drm/nvidia-drm-drv.h	2026-11-16 10:22:09.541546053 -0600
+@@ -36,6 +36,8 @@
+ 
+ void nv_drm_suspend_resume(NvBool suspend);
+ 
++NvBool nv_drm_modeset_blocked(void);
++
+ void nv_drm_register_drm_device(const struct NvKmsKapiGpuInfo *);
+ 
+ void nv_drm_update_drm_driver_features(void);
+diff -ruN a/nvidia-drm/nvidia-drm-modeset.c b/nvidia-drm/nvidia-drm-modeset.c
+--- a/nvidia-drm/nvidia-drm-modeset.c	2026-11-16 10:22:09.558558458 -0600
++++ b/nvidia-drm/nvidia-drm-modeset.c	2026-11-16 10:22:09.566264166 -0600
+@@ -25,6 +25,7 @@
+ #if defined(NV_DRM_AVAILABLE)
+ 
+ #include "nvidia-drm-priv.h"
++#include "nvidia-drm-drv.h"
+ #include "nvidia-drm-modeset.h"
+ #include "nvidia-drm-connector.h"
+ #include "nvidia-drm-crtc.h"
+@@ -546,6 +547,9 @@
+ {
+     int ret = 0;
+ 
++    if (nv_drm_modeset_blocked())
++        return -EAGAIN;
++
+     struct drm_crtc *crtc;
+     struct drm_crtc_state *crtc_state;
+     int i;

@@ -1,0 +1,783 @@
+diff -ruN a/drivers/iommu/arm/arm-smmu-v3/arm-smmu-v3.c b/drivers/iommu/arm/arm-smmu-v3/arm-smmu-v3.c
+--- a/drivers/iommu/arm/arm-smmu-v3/arm-smmu-v3.c	2026-11-16 10:49:41.683484394 -0600
++++ b/drivers/iommu/arm/arm-smmu-v3/arm-smmu-v3.c	2026-11-16 10:49:41.685725530 -0600
+@@ -27,6 +27,7 @@
+ #include <linux/pci-ats.h>
+ #include <linux/platform_device.h>
+ #include <linux/string_choices.h>
++#include <linux/suspend.h>
+ #include <kunit/visibility.h>
+ #include <uapi/linux/iommufd.h>
+ 
+@@ -2151,6 +2152,7 @@
+ }
+ 
+ static int arm_smmu_device_disable(struct arm_smmu_device *smmu);
++static void arm_smmu_cmdq_unstick(struct arm_smmu_device *smmu);
+ 
+ static irqreturn_t arm_smmu_gerror_handler(int irq, void *dev)
+ {
+@@ -2191,8 +2193,31 @@
+ 	if (active & GERROR_EVTQ_ABT_ERR)
+ 		dev_err(smmu->dev, "EVTQ write aborted -- events may have been lost\n");
+ 
+-	if (active & GERROR_CMDQ_ERR)
+-		arm_smmu_cmdq_skip_err(smmu);
++	if (active & GERROR_CMDQ_ERR) {
++		u32 cons = readl_relaxed(smmu->cmdq.q.cons_reg);
++
++		/*
++		 * Replacing the bad command with CMD_SYNC does not retire
++		 * it on this SMMU: CONS stays put and the interrupt storms.
++		 * One replacement is enough. The next time, skip the entry.
++		 * After that, mask the interrupt so the machine stays up.
++		 */
++		if (cons == smmu->cmdq_err_cons)
++			smmu->cmdq_err_repeats++;
++		else {
++			smmu->cmdq_err_cons = cons;
++			smmu->cmdq_err_repeats = 1;
++		}
++
++		if (smmu->cmdq_err_repeats == 1)
++			arm_smmu_cmdq_skip_err(smmu);
++		else if (smmu->cmdq_err_repeats < 4)
++			arm_smmu_cmdq_unstick(smmu);
++		else if (smmu->gerr_irq)
++			disable_irq_nosync(smmu->gerr_irq);
++		else if (smmu->combined_irq)
++			disable_irq_nosync(smmu->combined_irq);
++	}
+ 
+ 	writel(gerror, smmu->base + ARM_SMMU_GERRORN);
+ 	return IRQ_HANDLED;
+@@ -4269,6 +4294,45 @@
+ 					  1, ARM_SMMU_POLL_TIMEOUT_US);
+ }
+ 
++/*
++ * The global-error handler's CMD_SYNC replacement was rejected as well, so
++ * CONS never moves and the interrupt does not stop. Stop the queue, step
++ * past the entry, and let the handler clear GERROR before it runs again.
++ */
++static void arm_smmu_cmdq_unstick(struct arm_smmu_device *smmu)
++{
++	struct arm_smmu_queue *q = &smmu->cmdq.q;
++	u32 cons, idx, wrap, next, cr0;
++	int ret;
++
++	cons = readl_relaxed(q->cons_reg);
++	dev_err(smmu->dev, "CMDQ stuck at cons 0x%08x, skipping entry\n", cons);
++
++	cr0 = readl_relaxed(smmu->base + ARM_SMMU_CR0);
++	ret = arm_smmu_write_reg_sync(smmu, cr0 & ~CR0_CMDQEN,
++				      ARM_SMMU_CR0, ARM_SMMU_CR0ACK);
++	if (ret) {
++		dev_err(smmu->dev, "failed to disable CMDQ to skip error\n");
++		return;
++	}
++
++	idx = cons & ((1U << q->llq.max_n_shift) - 1);
++	wrap = cons & (1U << q->llq.max_n_shift);
++	next = (idx + 1) & ((1U << q->llq.max_n_shift) - 1);
++	if (next == 0)
++		wrap ^= 1U << q->llq.max_n_shift;
++
++	writel_relaxed(wrap | next, q->cons_reg);
++	q->llq.cons = wrap | next;
++	smmu->cmdq_err_cons = 0;
++	smmu->cmdq_err_repeats = 0;
++
++	ret = arm_smmu_write_reg_sync(smmu, cr0 | CR0_CMDQEN,
++				      ARM_SMMU_CR0, ARM_SMMU_CR0ACK);
++	if (ret)
++		dev_err(smmu->dev, "failed to re-enable CMDQ after skip\n");
++}
++
+ /* GBPA is "special" */
+ static int arm_smmu_update_gbpa(struct arm_smmu_device *smmu, u32 set, u32 clr)
+ {
+@@ -4673,6 +4737,144 @@
+ 	return 0;
+ }
+ 
++static u32 arm_smmu_queue_hw_pos(struct arm_smmu_ll_queue *llq, u32 val)
++{
++	return val & ((2U << llq->max_n_shift) - 1);
++}
++
++/*
++ * Hibernation resume. The boot kernel programmed this SMMU, then the image
++ * replaced memory. The hardware still holds the boot kernel's queue
++ * positions and its cached STEs, CDs and TLB entries, so a restored DMA
++ * mapping can resolve to a boot kernel page. NVMe completions then land
++ * in the wrong place and disk I/O never finishes. The noirq phase ends
++ * before any driver's .restore starts DMA.
++ */
++static int arm_smmu_device_restore_noirq(struct device *dev)
++{
++	struct arm_smmu_device *smmu = dev_get_drvdata(dev);
++	struct arm_smmu_cmdq_ent cmd = {};
++	u32 enables, gerror, pos;
++	u32 irqen = IRQ_CTRL_GERROR_IRQEN | IRQ_CTRL_EVTQ_IRQEN;
++	char step[48];
++	int ret;
++
++	if (!smmu)
++		return 0;
++
++	snprintf(step, sizeof(step), "smmu %s", dev_name(dev));
++	hibernation_progress(step);
++
++	ret = arm_smmu_device_disable(smmu);
++	if (ret)
++		return ret;
++
++	ret = arm_smmu_write_reg_sync(smmu, 0, ARM_SMMU_IRQ_CTRL,
++				      ARM_SMMU_IRQ_CTRLACK);
++	if (ret)
++		dev_warn(smmu->dev, "failed to disable irqs\n");
++
++	/* A latched CMDQ_ERR halts the queue once it is enabled again. */
++	gerror = readl_relaxed(smmu->base + ARM_SMMU_GERROR);
++	writel(gerror, smmu->base + ARM_SMMU_GERRORN);
++	smmu->cmdq_err_cons = 0;
++	smmu->cmdq_err_repeats = 0;
++
++	writel_relaxed(FIELD_PREP(CR1_TABLE_SH, ARM_SMMU_SH_ISH) |
++		       FIELD_PREP(CR1_TABLE_OC, CR1_CACHE_WB) |
++		       FIELD_PREP(CR1_TABLE_IC, CR1_CACHE_WB) |
++		       FIELD_PREP(CR1_QUEUE_SH, ARM_SMMU_SH_ISH) |
++		       FIELD_PREP(CR1_QUEUE_OC, CR1_CACHE_WB) |
++		       FIELD_PREP(CR1_QUEUE_IC, CR1_CACHE_WB),
++		       smmu->base + ARM_SMMU_CR1);
++	writel_relaxed(CR2_PTM | CR2_RECINVSID |
++		       ((smmu->features & ARM_SMMU_FEAT_E2H) ? CR2_E2H : 0),
++		       smmu->base + ARM_SMMU_CR2);
++
++	arm_smmu_write_strtab(smmu);
++
++	/* The command queue is idle: hardware PROD and CONS both at our PROD. */
++	pos = arm_smmu_queue_hw_pos(&smmu->cmdq.q.llq, smmu->cmdq.q.llq.prod);
++	writeq_relaxed(smmu->cmdq.q.q_base, smmu->base + ARM_SMMU_CMDQ_BASE);
++	writel_relaxed(pos, smmu->base + ARM_SMMU_CMDQ_PROD);
++	writel_relaxed(pos, smmu->base + ARM_SMMU_CMDQ_CONS);
++
++	enables = CR0_CMDQEN;
++	ret = arm_smmu_write_reg_sync(smmu, enables, ARM_SMMU_CR0,
++				      ARM_SMMU_CR0ACK);
++	if (ret) {
++		dev_err(smmu->dev, "failed to enable command queue\n");
++		return ret;
++	}
++
++	cmd.opcode = CMDQ_OP_CFGI_ALL;
++	arm_smmu_cmdq_issue_cmd_with_sync(smmu, &cmd);
++	/* The kernel runs at EL2 with VHE; DMA domains use EL2 ASIDs. */
++	if (smmu->features & ARM_SMMU_FEAT_HYP) {
++		cmd.opcode = CMDQ_OP_TLBI_EL2_ALL;
++		arm_smmu_cmdq_issue_cmd_with_sync(smmu, &cmd);
++	}
++	cmd.opcode = CMDQ_OP_TLBI_NSNH_ALL;
++	arm_smmu_cmdq_issue_cmd_with_sync(smmu, &cmd);
++
++	pos = arm_smmu_queue_hw_pos(&smmu->evtq.q.llq, smmu->evtq.q.llq.cons);
++	smmu->evtq.q.llq.prod = pos;
++	smmu->evtq.q.llq.cons = pos;
++	writeq_relaxed(smmu->evtq.q.q_base, smmu->base + ARM_SMMU_EVTQ_BASE);
++	writel_relaxed(pos, smmu->page1 + ARM_SMMU_EVTQ_PROD);
++	writel_relaxed(pos, smmu->page1 + ARM_SMMU_EVTQ_CONS);
++	enables |= CR0_EVTQEN;
++
++	if (smmu->features & ARM_SMMU_FEAT_PRI) {
++		pos = arm_smmu_queue_hw_pos(&smmu->priq.q.llq,
++					    smmu->priq.q.llq.cons);
++		smmu->priq.q.llq.prod = pos;
++		smmu->priq.q.llq.cons = pos;
++		writeq_relaxed(smmu->priq.q.q_base,
++			       smmu->base + ARM_SMMU_PRIQ_BASE);
++		writel_relaxed(pos, smmu->page1 + ARM_SMMU_PRIQ_PROD);
++		writel_relaxed(pos, smmu->page1 + ARM_SMMU_PRIQ_CONS);
++		enables |= CR0_PRIQEN;
++		irqen |= IRQ_CTRL_PRIQ_IRQEN;
++	}
++
++	if (smmu->features & ARM_SMMU_FEAT_ATS)
++		enables |= CR0_ATSCHK;
++
++	ret = arm_smmu_write_reg_sync(smmu, enables, ARM_SMMU_CR0,
++				      ARM_SMMU_CR0ACK);
++	if (ret) {
++		dev_err(smmu->dev, "failed to enable queues\n");
++		return ret;
++	}
++
++	ret = arm_smmu_write_reg_sync(smmu, irqen, ARM_SMMU_IRQ_CTRL,
++				      ARM_SMMU_IRQ_CTRLACK);
++	if (ret)
++		dev_warn(smmu->dev, "failed to enable irqs\n");
++
++	enables |= CR0_SMMUEN;
++	ret = arm_smmu_write_reg_sync(smmu, enables, ARM_SMMU_CR0,
++				      ARM_SMMU_CR0ACK);
++	if (ret) {
++		dev_err(smmu->dev, "failed to enable SMMU interface\n");
++		return ret;
++	}
++
++	if (smmu->impl_ops && smmu->impl_ops->device_reset) {
++		ret = smmu->impl_ops->device_reset(smmu);
++		if (ret)
++			dev_err(smmu->dev, "failed to reset impl\n");
++	}
++
++	dev_info(smmu->dev, "restored after hibernation\n");
++	return 0;
++}
++
++static const struct dev_pm_ops arm_smmu_pm_ops = {
++	.restore_noirq = arm_smmu_device_restore_noirq,
++};
++
+ #define IIDR_IMPLEMENTER_ARM		0x43b
+ #define IIDR_PRODUCTID_ARM_MMU_600	0x483
+ #define IIDR_PRODUCTID_ARM_MMU_700	0x487
+@@ -5371,6 +5573,7 @@
+ 		.name			= "arm-smmu-v3",
+ 		.of_match_table		= arm_smmu_of_match,
+ 		.suppress_bind_attrs	= true,
++		.pm			= pm_sleep_ptr(&arm_smmu_pm_ops),
+ 	},
+ 	.probe	= arm_smmu_device_probe,
+ 	.remove = arm_smmu_device_remove,
+diff -ruN a/fs/super.c b/fs/super.c
+--- a/fs/super.c	2026-11-16 10:49:41.856315753 -0600
++++ b/fs/super.c	2026-11-16 10:49:41.859268057 -0600
+@@ -1248,6 +1248,84 @@
+ 	__iterate_supers(filesystems_thaw_callback, NULL, SUPER_ITER_UNLOCKED);
+ }
+ 
++struct fs_thaw_hold {
++	struct super_block *sb;
++	struct list_head entry;
++};
++
++/*
++ * Lock every kernel-frozen filesystem before @between runs. Resume starts
++ * kernel threads so the superblock write can complete, and those threads
++ * block in the frozen filesystem while holding s_umount if the thaw has
++ * not taken that lock yet.
++ */
++void filesystems_thaw_around(void (*between)(void))
++{
++	struct super_block *sb, *prev = NULL;
++	struct fs_thaw_hold *hold, *tmp;
++	LIST_HEAD(held);
++	bool skipped = false;
++
++	spin_lock(&sb_lock);
++	list_for_each_entry(sb, &super_blocks, s_list) {
++		bool locked;
++
++		if (super_flags(sb, SB_DYING))
++			continue;
++		if (!sb->s_op->freeze_fs && !sb->s_op->freeze_super)
++			continue;
++
++		sb->s_count++;
++		spin_unlock(&sb_lock);
++
++		locked = super_flags(sb, SB_BORN) &&
++			 down_write_trylock(&sb->s_umount);
++		if (!locked) {
++			if (sb->s_writers.frozen == SB_FREEZE_COMPLETE)
++				skipped = true;
++		} else if (!atomic_inc_not_zero(&sb->s_active)) {
++			up_write(&sb->s_umount);
++		} else if (sb->s_writers.frozen != SB_FREEZE_COMPLETE) {
++			deactivate_locked_super(sb);
++		} else {
++			hold = kmalloc(sizeof(*hold), GFP_ATOMIC);
++			if (!hold) {
++				deactivate_locked_super(sb);
++				skipped = true;
++			} else {
++				hold->sb = sb;
++				list_add_tail(&hold->entry, &held);
++			}
++		}
++
++		spin_lock(&sb_lock);
++		if (prev)
++			__put_super(prev);
++		prev = sb;
++	}
++	if (prev)
++		__put_super(prev);
++	spin_unlock(&sb_lock);
++
++	if (between)
++		between();
++
++	list_for_each_entry_safe(hold, tmp, &held, entry) {
++		int err;
++
++		list_del(&hold->entry);
++		err = thaw_super_locked(hold->sb,
++					FREEZE_EXCL | FREEZE_HOLDER_KERNEL,
++					filesystems_freeze_ptr);
++		if (err)
++			deactivate_super(hold->sb);
++		kfree(hold);
++	}
++
++	if (skipped)
++		filesystems_thaw();
++}
++
+ static DEFINE_IDA(unnamed_dev_ida);
+ 
+ /**
+diff -ruN a/include/linux/suspend.h b/include/linux/suspend.h
+--- a/include/linux/suspend.h	2026-11-16 10:49:41.704406920 -0600
++++ b/include/linux/suspend.h	2026-11-16 10:49:41.707651000 -0600
+@@ -399,6 +399,7 @@
+ 
+ int hibernate_quiet_exec(int (*func)(void *data), void *data);
+ int hibernate_resume_nonboot_cpu_disable(void);
++void hibernation_progress(const char *step);
+ int arch_hibernation_header_save(void *addr, unsigned int max_size);
+ int arch_hibernation_header_restore(void *addr);
+ 
+@@ -416,6 +417,7 @@
+ static inline int hibernate_quiet_exec(int (*func)(void *data), void *data) {
+ 	return -ENOTSUPP;
+ }
++static inline void hibernation_progress(const char *step) {}
+ #endif /* CONFIG_HIBERNATION */
+ 
+ #if defined(CONFIG_HIBERNATION) && defined(CONFIG_SUSPEND)
+diff -ruN a/kernel/power/hibernate.c b/kernel/power/hibernate.c
+--- a/kernel/power/hibernate.c	2026-11-16 10:49:41.734503253 -0600
++++ b/kernel/power/hibernate.c	2026-11-16 10:49:41.738521013 -0600
+@@ -33,10 +33,55 @@
+ #include <linux/ktime.h>
+ #include <linux/security.h>
+ #include <linux/secretmem.h>
++#include <linux/efi.h>
++#include <linux/font.h>
++#include <linux/io.h>
++#include <linux/sysfb.h>
++#include <linux/panic.h>
++#include <linux/sched/debug.h>
++#include <linux/workqueue.h>
+ #include <trace/events/power.h>
+ 
+ #include "power.h"
+ 
++static void hibernation_resume_mark(const char *step);
++static void hibernation_panel_draw(const char *text);
++
++/*
++ * A stall in the PREPARE notifiers or after the restore jump leaves no
++ * journal and no oops, so pstore stays empty. If either phase has not
++ * finished in time, log where it is and panic so efi_pstore keeps the log.
++ */
++#define HIBERNATE_RESUME_WATCHDOG_SECS	120
++static char hibernation_last_step[64];
++static char hibernation_steps[16][40];
++static unsigned int hibernation_nsteps;
++static struct task_struct *hibernation_resume_task;
++
++static void hibernation_resume_watchdog_fn(struct work_struct *work)
++{
++	unsigned int i;
++
++	hibernation_panel_draw("hibernate watchdog");
++	console_verbose();
++	pr_emerg("stalled at \"%s\", blocked tasks:\n",
++		 hibernation_last_step);
++	show_state_filter(TASK_UNINTERRUPTIBLE);
++	if (hibernation_resume_task) {
++		pr_emerg("hibernating task:\n");
++		sched_show_task(hibernation_resume_task);
++	}
++	i = hibernation_nsteps > ARRAY_SIZE(hibernation_steps) ?
++	    hibernation_nsteps - ARRAY_SIZE(hibernation_steps) : 0;
++	for (; i < hibernation_nsteps; i++)
++		pr_emerg("step %u: %s\n", i,
++			 hibernation_steps[i % ARRAY_SIZE(hibernation_steps)]);
++	panic_timeout = 10;
++	panic("hibernation stalled at \"%s\"", hibernation_last_step);
++}
++static DECLARE_DELAYED_WORK(hibernation_resume_watchdog,
++			    hibernation_resume_watchdog_fn);
++
+ 
+ static int nocompress;
+ static int noresume;
+@@ -365,6 +410,10 @@
+ 	if (!in_suspend) {
+ 		events_check_enabled = false;
+ 		clear_or_poison_free_pages();
++		hibernation_resume_task = current;
++		queue_delayed_work(system_unbound_wq,
++				   &hibernation_resume_watchdog,
++				   HIBERNATE_RESUME_WATCHDOG_SECS * HZ);
+ 	}
+ 
+ 	platform_leave(platform_mode);
+@@ -479,9 +528,15 @@
+ 	if (error || !in_suspend)
+ 		swsusp_free();
+ 
++	if (!in_suspend)
++		hibernation_resume_mark("devices");
++
+ 	msg = in_suspend ? (error ? PMSG_RECOVER : PMSG_THAW) : PMSG_RESTORE;
+ 	dpm_resume(msg);
+ 
++	if (!in_suspend)
++		hibernation_resume_mark("consoles");
++
+ 	if (error || !in_suspend)
+ 		pm_restore_gfp_mask();
+ 
+@@ -782,12 +837,19 @@
+ #define COMPRESSION_ALGO_LZO "lzo"
+ #define COMPRESSION_ALGO_LZ4 "lz4"
+ 
++static void hibernation_thaw_threads(void)
++{
++	hibernation_resume_mark("thaw threads");
++	thaw_kernel_threads();
++}
++
+ /**
+  * hibernate - Carry out system hibernation, including saving the image.
+  */
+ int hibernate(void)
+ {
+ 	bool snapshot_test = false;
++	bool restored = false;
+ 	unsigned int sleep_flags;
+ 	int error;
+ 
+@@ -816,7 +878,11 @@
+ 
+ 	pr_info("hibernation entry\n");
+ 	pm_prepare_console();
++	hibernation_resume_task = current;
++	queue_delayed_work(system_unbound_wq, &hibernation_resume_watchdog,
++			   HIBERNATE_RESUME_WATCHDOG_SECS * HZ);
+ 	error = pm_notifier_call_chain_robust(PM_HIBERNATION_PREPARE, PM_POST_HIBERNATION);
++	cancel_delayed_work_sync(&hibernation_resume_watchdog);
+ 	if (error)
+ 		goto Restore;
+ 
+@@ -875,6 +941,8 @@
+ 		in_suspend = 0;
+ 		pm_restore_gfp_mask();
+ 	} else {
++		restored = true;
++		hibernation_resume_mark("thaw");
+ 		pm_pr_dbg("Hibernation image restored successfully.\n");
+ 	}
+ 
+@@ -888,12 +956,27 @@
+ 		if (!error)
+ 			error = load_image_and_restore();
+ 	}
++	/*
++	 * Take every frozen filesystem's lock while no other task can
++	 * run, then start kernel threads so the superblock write can
++	 * finish. Starting the threads first let one block in the
++	 * frozen filesystem holding s_umount. The screen stayed on
++	 * "thaw fs".
++	 */
++	if (restored) {
++		hibernation_resume_mark("thaw fs");
++		filesystems_thaw_around(hibernation_thaw_threads);
++		hibernation_resume_mark("fs thawed");
++	}
+ 	thaw_processes();
+ 
+ 	/* Don't bother checking whether freezer_test_done is true */
+ 	freezer_test_done = false;
++	if (restored)
++		hibernation_resume_mark("post");
+  Exit:
+-	filesystems_thaw();
++	if (!restored)
++		filesystems_thaw();
+  Notify:
+ 	pm_notifier_call_chain(PM_POST_HIBERNATION);
+  Restore:
+@@ -901,6 +984,8 @@
+ 	hibernate_release();
+  Unlock:
+ 	unlock_system_sleep(sleep_flags);
++	if (restored)
++		cancel_delayed_work(&hibernation_resume_watchdog);
+ 	pr_info("hibernation exit\n");
+ 
+ 	return error;
+@@ -1038,6 +1123,187 @@
+ 	return early_lookup_bdev(resume_file, &swsusp_resume_device);
+ }
+ 
++/*
++ * The quiet console stops updating once userspace is frozen: the later
++ * pr_err lines stay in the printk buffer. Draw the current step into the
++ * firmware framebuffer as well. Its address is saved from the boot kernel,
++ * because the restored kernel's own console is not the one on the panel.
++ * HibernateFb-7a9c3e21-4b18-4d55-9f60-1c8e5d2a6b44
++ */
++struct hibernate_fb {
++	u64 base;
++	u32 stride;
++	u32 width;
++	u32 height;
++	u16 depth;
++	u16 pad;
++};
++
++static efi_char16_t hibernate_fb_name[] = {
++	'H', 'i', 'b', 'e', 'r', 'n', 'a', 't', 'e', 'F', 'b', 0
++};
++static efi_guid_t hibernate_fb_guid = EFI_GUID(0x7a9c3e21, 0x4b18, 0x4d55,
++					       0x9f, 0x60, 0x1c, 0x8e, 0x5d,
++					       0x2a, 0x6b, 0x44);
++static struct hibernate_fb hibernate_fb;
++static bool hibernate_fb_ready;
++static void *hibernate_fb_map;
++
++static void hibernation_panel_capture(void)
++{
++	struct screen_info *si = &sysfb_primary_display.screen;
++	u64 base = __screen_info_lfb_base(si);
++	u32 attr = EFI_VARIABLE_NON_VOLATILE |
++		   EFI_VARIABLE_BOOTSERVICE_ACCESS |
++		   EFI_VARIABLE_RUNTIME_ACCESS;
++
++	if (!base || si->lfb_depth != 32 || !si->lfb_linelength)
++		return;
++	if (si->lfb_width < 640 || si->lfb_height < 480)
++		return;
++	if (si->lfb_linelength < si->lfb_width * 4)
++		return;
++	if ((u64)si->lfb_linelength * si->lfb_height > (64UL << 20))
++		return;
++
++	hibernate_fb.base = base;
++	hibernate_fb.stride = si->lfb_linelength;
++	hibernate_fb.width = si->lfb_width;
++	hibernate_fb.height = si->lfb_height;
++	hibernate_fb.depth = 32;
++	hibernate_fb_ready = true;
++	if (efi_enabled(EFI_RUNTIME_SERVICES))
++		efivar_set_variable(hibernate_fb_name, &hibernate_fb_guid, attr,
++				    sizeof(hibernate_fb), &hibernate_fb);
++}
++
++static void hibernation_panel_load(void)
++{
++	unsigned long size = sizeof(hibernate_fb);
++	u32 attr = 0;
++	efi_status_t status;
++
++	if (hibernate_fb_ready || !efi_enabled(EFI_RUNTIME_SERVICES))
++		return;
++	status = efivar_get_variable(hibernate_fb_name, &hibernate_fb_guid,
++				     &attr, &size, &hibernate_fb);
++	if (status == EFI_SUCCESS && size == sizeof(hibernate_fb) &&
++	    hibernate_fb.base && hibernate_fb.depth == 32)
++		hibernate_fb_ready = true;
++}
++
++static void hibernation_panel_draw(const char *text)
++{
++	const struct font_desc *font;
++	unsigned int rowbytes, scale = 2;
++	unsigned int glyph_w, glyph_h, n, i, cx, cy, sx, sy;
++	u32 stride, width;
++	u8 *map;
++	size_t size;
++
++	if (!hibernate_fb_ready)
++		hibernation_panel_load();
++	if (!hibernate_fb_ready)
++		return;
++
++	font = find_font("TER16x32");
++	if (!font)
++		font = find_font("VGA8x16");
++	if (!font)
++		return;
++
++	size = (size_t)hibernate_fb.stride * hibernate_fb.height;
++	if (!hibernate_fb_map) {
++		hibernate_fb_map = memremap(hibernate_fb.base, size, MEMREMAP_WC);
++		if (!hibernate_fb_map)
++			hibernate_fb_map = ioremap_wc(hibernate_fb.base, size);
++		if (!hibernate_fb_map)
++			return;
++	}
++
++	map = hibernate_fb_map;
++	stride = hibernate_fb.stride;
++	width = hibernate_fb.width;
++	rowbytes = DIV_ROUND_UP(font->width, 8);
++	glyph_w = font->width * scale;
++	glyph_h = font->height * scale;
++	if (glyph_h > hibernate_fb.height)
++		return;
++
++	n = strnlen(text, 64);
++	for (cy = 0; cy < glyph_h; cy++)
++		memset(map + (size_t)cy * stride, 0, min_t(u32, stride, width * 4));
++
++	for (i = 0; i < n; i++) {
++		unsigned char ch = text[i];
++		const u8 *glyph;
++
++		if (ch >= font->charcount)
++			continue;
++		glyph = font->data + (size_t)ch * font->height * rowbytes;
++		for (cy = 0; cy < font->height; cy++) {
++			for (cx = 0; cx < font->width; cx++) {
++				if (!(glyph[cy * rowbytes + cx / 8] &
++				      (0x80 >> (cx % 8))))
++					continue;
++				for (sy = 0; sy < scale; sy++) {
++					u8 *row = map + ((cy * scale + sy) *
++							 (size_t)stride);
++
++					for (sx = 0; sx < scale; sx++) {
++						u32 px = i * glyph_w +
++							 cx * scale + sx;
++						u32 *pix;
++
++						if (px >= width)
++							continue;
++						pix = (u32 *)(row + px * 4);
++						*pix = 0x00ffffff;
++					}
++				}
++			}
++		}
++	}
++	wmb();
++}
++
++void hibernation_progress(const char *step)
++{
++	/*
++	 * Draw before printk. pr_flush() waits on the console lock, and
++	 * after thaw that lock can be held by a task blocked in a
++	 * filesystem that is still frozen.
++	 */
++	strscpy(hibernation_last_step, step);
++	strscpy(hibernation_steps[hibernation_nsteps++ %
++				  ARRAY_SIZE(hibernation_steps)], step);
++	hibernation_panel_draw(step);
++	pr_err("resume %s\n", step);
++}
++EXPORT_SYMBOL_GPL(hibernation_progress);
++
++/*
++ * Shown on the quiet console and stored in the same EFI variable as the
++ * NVIDIA steps. The last value is what a hard power-off leaves behind.
++ * HibernateStep-7a9c3e21-4b18-4d55-9f60-1c8e5d2a6b44
++ */
++static void hibernation_resume_mark(const char *step)
++{
++	static efi_char16_t name[] = {
++		'H', 'i', 'b', 'e', 'r', 'n', 'a', 't', 'e', 'S', 't', 'e', 'p', 0
++	};
++	efi_guid_t guid = EFI_GUID(0x7a9c3e21, 0x4b18, 0x4d55,
++				   0x9f, 0x60, 0x1c, 0x8e, 0x5d, 0x2a, 0x6b, 0x44);
++	u32 attr = EFI_VARIABLE_NON_VOLATILE |
++		   EFI_VARIABLE_BOOTSERVICE_ACCESS |
++		   EFI_VARIABLE_RUNTIME_ACCESS;
++
++	hibernation_progress(step);
++	if (efi_enabled(EFI_RUNTIME_SERVICES))
++		efivar_set_variable(name, &guid, attr, strlen(step) + 1,
++				    (void *)step);
++}
++
+ static int software_resume(void)
+ {
+ 	int error;
+@@ -1076,20 +1342,24 @@
+ 	}
+ 
+ 	pr_info("resume from hibernation\n");
++	console_loglevel = CONSOLE_LOGLEVEL_MOTORMOUTH;
++	hibernation_panel_capture();
+ 	pm_prepare_console();
+ 	error = pm_notifier_call_chain_robust(PM_RESTORE_PREPARE, PM_POST_RESTORE);
+ 	if (error)
+ 		goto Restore;
+ 
++	hibernation_resume_mark("freeze filesystems");
+ 	filesystems_freeze(filesystem_freeze_enabled);
+ 
+-	pm_pr_dbg("Preparing processes for hibernation restore.\n");
++	hibernation_resume_mark("freeze processes");
+ 	error = freeze_processes();
+ 	if (error) {
+ 		filesystems_thaw();
+ 		goto Close_Finish;
+ 	}
+ 
++	hibernation_resume_mark("freeze threads");
+ 	error = freeze_kernel_threads();
+ 	if (error) {
+ 		thaw_processes();
+@@ -1097,6 +1367,7 @@
+ 		goto Close_Finish;
+ 	}
+ 
++	hibernation_resume_mark("read image");
+ 	error = load_image_and_restore();
+ 	thaw_processes();
+ 	filesystems_thaw();
+diff -ruN a/kernel/power/swap.c b/kernel/power/swap.c
+--- a/kernel/power/swap.c	2026-11-16 10:49:41.761532147 -0600
++++ b/kernel/power/swap.c	2026-11-16 10:49:41.765038818 -0600
+@@ -1117,9 +1117,13 @@
+ 			ret = hib_wait_io(&hb);
+ 		if (ret)
+ 			break;
+-		if (!(nr_pages % m))
+-			pr_info("Image loading progress: %3d%%\n",
+-				nr_pages / m * 10);
++		if (!(nr_pages % m)) {
++			char buf[16];
++
++			scnprintf(buf, sizeof(buf), "read %u%%",
++				  nr_pages / m * 10);
++			hibernation_progress(buf);
++		}
+ 		nr_pages++;
+ 	}
+ 	err2 = hib_wait_io(&hb);
+@@ -1454,9 +1458,13 @@
+ 				memcpy(data_of(*snapshot),
+ 				       data[thr].unc + off, PAGE_SIZE);
+ 
+-				if (!(nr_pages % m))
+-					pr_info("Image loading progress: %3d%%\n",
+-						nr_pages / m * 10);
++				if (!(nr_pages % m)) {
++					char buf[16];
++
++					scnprintf(buf, sizeof(buf), "read %u%%",
++						  nr_pages / m * 10);
++					hibernation_progress(buf);
++				}
+ 				nr_pages++;
+ 
+ 				ret = snapshot_write_next(snapshot);
