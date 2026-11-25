@@ -103,6 +103,7 @@ sudo update-grub
 - Keep the `proart-audio` sleep hook (`/usr/lib/systemd/system-sleep/proart-audio`) enabled. It keeps the audio power domain on during sleep. Without it the microphone, headphone jack and tweeters can stop working after a few minutes asleep. Sleep still reaches 1.5 W with it.
 - Do not unload or reload the audio or codec drivers on a running system. Reboot instead.
 - `AGENTS.md` holds the detailed working notes in shorthand, including the hibernation investigation.
+- Chrome's hardware video decode, and why Meet encode stays on the CPU, is in [docs/chrome-video.md](docs/chrome-video.md).
 
 ## Files
 
@@ -116,3 +117,4 @@ sudo update-grub
 | `patches/linux-nvidia-7.0.0-hibernate.patch`, `patches/*gb20b*` | The abandoned hibernation work on Ubuntu's 7.0 kernel and the NVIDIA driver |
 | `hibernation.fragment`, `dracut/` | Config and initramfs pieces from the hibernation work |
 | `CHANGES.md` | What changed and what was learned, in order |
+| `docs/chrome-video.md` | Chrome VA-API decode on this GPU, and the Meet encode limit |
