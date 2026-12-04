@@ -1,0 +1,13 @@
+[Unit]
+Description=Set the battery charge limit
+Documentation=file:/etc/proart-charge-limit
+After=local-fs.target
+ConditionPathExists=/etc/proart-charge-limit
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/proart-charge-limit
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

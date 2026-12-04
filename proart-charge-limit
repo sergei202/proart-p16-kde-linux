@@ -1,0 +1,43 @@
+#!/bin/sh
+# Write CHARGE_LIMIT from /etc/proart-charge-limit to the battery.
+# Also used as a systemd-sleep hook: $1 is "pre" or "post".
+set -eu
+
+if [ "${1-}" = pre ]; then
+	exit 0
+fi
+
+conf=/etc/proart-charge-limit
+node=/sys/class/power_supply/BAT0/charge_control_end_threshold
+
+# shellcheck disable=SC1090
+. "$conf"
+
+case ${CHARGE_LIMIT-} in
+''|*[!0-9]*)
+	echo "proart-charge-limit: CHARGE_LIMIT must be an integer in $conf" >&2
+	exit 1
+	;;
+esac
+
+if [ "$CHARGE_LIMIT" -lt 1 ] || [ "$CHARGE_LIMIT" -gt 100 ]; then
+	echo "proart-charge-limit: CHARGE_LIMIT must be from 1 to 100, not $CHARGE_LIMIT" >&2
+	exit 1
+fi
+
+i=0
+while [ ! -w "$node" ]; do
+	i=$((i + 1))
+	if [ "$i" -gt 30 ]; then
+		echo "proart-charge-limit: $node did not appear" >&2
+		exit 1
+	fi
+	sleep 1
+done
+
+printf '%s\n' "$CHARGE_LIMIT" >"$node"
+got=$(cat "$node")
+if [ "$got" != "$CHARGE_LIMIT" ]; then
+	echo "proart-charge-limit: wrote $CHARGE_LIMIT but $node reads '$got'" >&2
+	exit 1
+fi

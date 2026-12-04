@@ -1,5 +1,9 @@
 # Changes
 
+## 2026-12-04 — Display brightness keys
+
+F5 and F6 do nothing. The `0B05:4B42` keyboard sends them as Consumer usages `0x6f` (brighter) and `0x70` (dimmer), and `hid-asus` drops every Consumer usage except mute and volume. `patches/hid-asus-4b42-brightness-keys.patch` lets those two through, so they become `KEY_BRIGHTNESSUP` and `KEY_BRIGHTNESSDOWN`. The release stays `7.3.0-p16`. This build linked `vmlinux` again, so after the next boot `uname` shows `#2`. That number is the kernel build number (`UTS_VERSION`); the next link makes it `#3`. The check that this fix is loaded is `modinfo hid_asus` srcversion `807501822CED5C00F38DC0F`.
+
 ## 2026-11-16 — Low-power sleep on Linux 7.3
 
 Hibernation is shelved. The N1X's GPU firmware cannot keep its state across a power-off, so every resume would have to restart the GPU from scratch underneath a running desktop.

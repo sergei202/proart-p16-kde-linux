@@ -72,7 +72,9 @@ while IFS= read -r p; do
 	patches+=("$series/improvements/kernel/$p")
 done <"$series/improvements/kernel/series"
 route=$series/improvements/audio/route-h7607ba.patch
-patches+=("$route" "$here/patches/hid-ilitek-5554-ignore-pen-battery.patch")
+patches+=("$route" \
+	"$here/patches/hid-ilitek-5554-ignore-pen-battery.patch" \
+	"$here/patches/hid-asus-4b42-brightness-keys.patch")
 recipe=$(cat "${patches[@]}" | sha256sum | cut -d' ' -f1)
 
 if [ -d "$tree" ]; then
