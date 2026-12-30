@@ -1,0 +1,10 @@
+# The keyboard is I2C 0B05:4B42 and the touchpad is PixArt 093A:4F01.
+# libinput only runs disable-while-typing for a keyboard tagged internal,
+# and it does not tag I2C keyboards on its own. Without this, the touchpad
+# setting is on and never sees a key.
+[ASUS ProArt P16 H7607BA Keyboard]
+MatchUdevType=keyboard
+MatchBus=i2c
+MatchVendor=0x0B05
+MatchProduct=0x4B42
+AttrKeyboardIntegration=internal

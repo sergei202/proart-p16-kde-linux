@@ -1,0 +1,127 @@
+--- a/drivers/soc/mediatek/power_wrap/power_wrap.c
++++ b/drivers/soc/mediatek/power_wrap/power_wrap.c
+@@ -152,6 +152,34 @@
+ module_param_cb(usb4_release, &usb4_release_ops, &usb4_release, 0444);
+ MODULE_PARM_DESC(usb4_release,
+ 		 "Release the USB4 resources left powered by the bootloader once xHCI has bound (default: false on N1x laptops, true elsewhere)");
++
++/*
++ * LPS0 function 7 (EC 0x9a) is the Modern Standby entry. On the H7607BA a
++ * sleep that has been sent it stays near 1.5 W and then powers off after
++ * about ten hours; the next power button is a cold boot. Screen-off and
++ * sleep entry still run, and those are what arm lid wake. Write Y to send
++ * function 7 again. lps0_entry=N also skips function 5 (EC 0xae).
++ */
++static bool lps0_ms_entry;
++module_param(lps0_ms_entry, bool, 0644);
++MODULE_PARM_DESC(lps0_ms_entry,
++		 "Send LPS0 modern-standby entry (function 7) during s2idle (default: N)");
++
++static bool lps0_entry = true;
++module_param(lps0_entry, bool, 0644);
++MODULE_PARM_DESC(lps0_entry,
++		 "Send LPS0 sleep entry (function 5) during s2idle (default: Y)");
++
++bool pwrap_lps0_ms_entry_enabled(void)
++{
++	return lps0_ms_entry;
++}
++
++bool pwrap_lps0_entry_enabled(void)
++{
++	return lps0_entry;
++}
++
+ static struct notifier_block pwrap_usb4_nb;
+ 
+ /* Controllers found unbound by the collection pass, before commit. */
+--- a/drivers/soc/mediatek/power_wrap/power_wrap_lps0.c
++++ b/drivers/soc/mediatek/power_wrap/power_wrap_lps0.c
+@@ -13,6 +13,20 @@
+ 
+ #include "power_wrap.h"
+ 
++/*
++ * The series test links this file alone and must keep sending both entries.
++ * The driver replaces these with the module parameters.
++ */
++__attribute__((weak)) bool pwrap_lps0_ms_entry_enabled(void)
++{
++	return true;
++}
++
++__attribute__((weak)) bool pwrap_lps0_entry_enabled(void)
++{
++	return true;
++}
++
+ static const guid_t pwrap_lps0_guid = GUID_INIT(0x11e00d56, 0xce64, 0x47ce,
+ 					     0x83, 0x7b, 0x1f, 0x89, 0x8f, 0x9a, 0xa4, 0x61);
+ 
+@@ -73,12 +87,14 @@
+ 	lps0->screen_off = true;
+ 	if (pwrap_lps0_dsm(lps0, PWRAP_LPS0_SCREEN_OFF))
+ 		goto restore;
+-	if (lps0->functions & BIT_ULL(PWRAP_LPS0_MS_ENTRY)) {
++	if (pwrap_lps0_ms_entry_enabled() &&
++	    (lps0->functions & BIT_ULL(PWRAP_LPS0_MS_ENTRY))) {
+ 		lps0->ms_entered = true;
+ 		if (pwrap_lps0_dsm(lps0, PWRAP_LPS0_MS_ENTRY))
+ 			goto restore;
+ 	}
+-	if (lps0->functions & BIT_ULL(PWRAP_LPS0_ENTRY)) {
++	if (pwrap_lps0_entry_enabled() &&
++	    (lps0->functions & BIT_ULL(PWRAP_LPS0_ENTRY))) {
+ 		lps0->lps0_entered = true;
+ 		if (pwrap_lps0_dsm(lps0, PWRAP_LPS0_ENTRY))
+ 			goto restore;
+@@ -151,14 +167,22 @@
+ 	ret = pwrap_lps0_dsm(lps0, PWRAP_LPS0_SCREEN_OFF);
+ 	if (ret)
+ 		goto restore;
+-	lps0->ms_entered = true;
+-	ret = pwrap_lps0_dsm(lps0, PWRAP_LPS0_MS_ENTRY);
+-	if (ret)
+-		goto restore;
+-	lps0->lps0_entered = true;
+-	ret = pwrap_lps0_dsm(lps0, PWRAP_LPS0_ENTRY);
+-	if (ret)
+-		goto restore;
++	if (pwrap_lps0_ms_entry_enabled()) {
++		lps0->ms_entered = true;
++		ret = pwrap_lps0_dsm(lps0, PWRAP_LPS0_MS_ENTRY);
++		if (ret)
++			goto restore;
++	} else {
++		dev_info(dev, "LPS0 modern-standby entry skipped\n");
++	}
++	if (pwrap_lps0_entry_enabled()) {
++		lps0->lps0_entered = true;
++		ret = pwrap_lps0_dsm(lps0, PWRAP_LPS0_ENTRY);
++		if (ret)
++			goto restore;
++	} else {
++		dev_info(dev, "LPS0 sleep entry skipped\n");
++	}
+ 
+ 	/* Dispatch the delayed EC event before suspend_device_irqs(). */
+ 	msleep(3000);
+@@ -264,5 +288,9 @@
+ 	priv->lps0 = lps0;
+ 	dev_info(dev, "LPS0 EC sleep notifications enabled (functions %#llx)\n",
+ 		 functions);
++	if (!pwrap_lps0_ms_entry_enabled())
++		dev_info(dev, "LPS0 modern-standby entry disabled (power_wrap_drv.lps0_ms_entry=Y restores it)\n");
++	if (!pwrap_lps0_entry_enabled())
++		dev_info(dev, "LPS0 sleep entry disabled (power_wrap_drv.lps0_entry=Y restores it)\n");
+ 	return 0;
+ }
+--- a/drivers/soc/mediatek/power_wrap/inc/power_wrap.h
++++ b/drivers/soc/mediatek/power_wrap/inc/power_wrap.h
+@@ -169,3 +169,6 @@
+ void pwrap_acpi_dpm_config_free(struct pwrap_dev_ctrl *ctrl);
+ 
++bool pwrap_lps0_ms_entry_enabled(void);
++bool pwrap_lps0_entry_enabled(void);
++
+ #endif

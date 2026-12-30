@@ -74,7 +74,8 @@ done <"$series/improvements/kernel/series"
 route=$series/improvements/audio/route-h7607ba.patch
 patches+=("$route" \
 	"$here/patches/hid-ilitek-5554-ignore-pen-battery.patch" \
-	"$here/patches/hid-asus-4b42-brightness-keys.patch")
+	"$here/patches/hid-asus-4b42-brightness-keys.patch" \
+	"$here/patches/power-wrap-skip-lps0-ms-entry.patch")
 recipe=$(cat "${patches[@]}" | sha256sum | cut -d' ' -f1)
 
 if [ -d "$tree" ]; then
